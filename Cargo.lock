@@ -4711,6 +4711,7 @@ dependencies = [
 name = "veld-desktop-core"
 version = "16.89.3"
 dependencies = [
+ "indexmap",
  "nix 0.29.0",
  "serde",
  "serde_json",
