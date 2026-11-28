@@ -4708,6 +4708,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "veld-desktop-core"
+version = "16.89.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "veld-engine"
 version = "16.89.3"
 dependencies = [

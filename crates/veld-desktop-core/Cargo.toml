@@ -1,0 +1,15 @@
+[package]
+name = "veld-desktop-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Pure policy and state logic of Veld Desktop's native (GPUI + CEF) shell"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

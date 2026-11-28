@@ -9,6 +9,7 @@ members = [
     "crates/veld-stats",
     "crates/veld-gateway",
     "crates/veld-sign",
+    "crates/veld-desktop-core",
 ]
 resolver = "2"
 
