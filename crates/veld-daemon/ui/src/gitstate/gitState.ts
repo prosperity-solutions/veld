@@ -39,8 +39,10 @@ import type { WorktreeGitSignals } from "../api";
  * which may be probabilistic where a glyph may not.
  *
  * **A branch that was never pushed** — no upstream, so no count, so nothing to
- * report. Rare in practice, because a worktree veld creates branches from
- * `origin/<default>` and gets an upstream automatically.
+ * report. A worktree veld creates with plain git branches from
+ * `origin/<default>` and gets an upstream automatically; one it creates with
+ * git-cow (`worktree.gitCow`) tracks nothing, so it shows no glyph until its
+ * first `git push -u`.
  *
  * **`behind`** gets no glyph for the same reason — being behind is not work you are
  * holding, and the top bar's staleness pill already answers it for the main

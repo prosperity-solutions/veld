@@ -317,6 +317,15 @@ export interface CreatedWorktree extends Worktree {
    * sentence, fix included.
    */
   outfit?: { profile: string; error?: string };
+  /**
+   * Present when git-cow was used (`worktree.gitCow`). `template` is the one it
+   * was pointed at, absent when the repo's own `cow.base` chose it.
+   * `fallback` set means git-cow could not clone and ran plain
+   * `git worktree add` itself: the worktree exists, as a full checkout.
+   * `post_checkout_error` set means the repo's `post-checkout` hook failed after
+   * the clone; the worktree exists either way.
+   */
+  git_cow?: { template?: string; fallback?: string; post_checkout_error?: string };
 }
 
 /**

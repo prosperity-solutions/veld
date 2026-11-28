@@ -354,12 +354,15 @@ which files, how to tell it is done.
 Exit status: `0` created; `1` refused, so nothing was created; `2` bad flags, a
 missing or too-long title, or an unreadable prompt file; `3` not inside a worktree Veld knows; `4` no such
 group; `5` no such agent pane; **`6` it may exist without everything you
-asked for** — a large checkout can take longer than the command waits, or the
+asked for** — a large checkout can take longer than the command waits (up to
+ten minutes, since a git-cow create refreshes its template first: give the
+command a timeout that long), or the
 hand-off failed partway — so check the rail and **do not run it again** (the
 retry would collide with its branch); `7` an outfit profile is needed and none
 was named, or the one named is not offered here (nothing created); `8` the
-worktree was created but outfit could not put it in that profile, so no agent
-waits in it — the message says how to fix it. `--json` prints `{"id", "path",
+worktree was created but outfit could not put it in that profile, or — when
+git-cow made it (`worktree.gitCow`) — its `post-checkout` hook failed, so no
+agent waits in it — the message says why. `--json` prints `{"id", "path",
 "branch", "alias", "name", "waiting", "starting", "agent", "outfit"}` on stdout,
 where `waiting` says an agent goes with the worktree, `starting` that Veld took
 its start on (false: it waits until the human opens the worktree; true can

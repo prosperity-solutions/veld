@@ -8264,9 +8264,11 @@ function AppInner(props: {
             // waiting for a pane nothing will open.
             if (agent !== undefined && prompt !== undefined) {
               const spec = created.ide.panes.find((p) => p.id === agent);
-              if (created.outfit?.error) {
-                // Not started, and the draft is kept (see the outfit toast
-                // below): nothing may run in a profile the user did not choose.
+              if (created.outfit?.error || created.git_cow?.post_checkout_error) {
+                // Not started, and the draft is kept (see the outfit and hook
+                // toasts below): nothing may run in a profile the user did not
+                // choose, or in a checkout whose post-checkout hook — the
+                // clone's default outfit profile among others — did not run.
                 // Keeps the toast owner below as the single report.
               } else if (spec !== undefined && paneTakesPrompt(spec)) {
                 pendingAgentRef.current = {
@@ -8352,6 +8354,23 @@ function AppInner(props: {
                 created.outfit.error,
               );
             }
+            // git-cow (`worktree.gitCow`): the checkout exists either way. A failed
+            // hook is what plain `git worktree add` would have refused the create
+            // over; a fallback is a full-size checkout where a clone was expected,
+            // which otherwise only the daemon log would know.
+            if (created.git_cow?.post_checkout_error) {
+              notifyError(
+                `${worktreeLabel(created)} was created, but its post-checkout hook failed${agent !== undefined && prompt !== undefined ? "; no agent was started" : ""}`,
+                created.git_cow.post_checkout_error,
+              );
+            } else if (created.git_cow?.fallback) {
+              // Its own toast, not a redirect: that slot holds one message, and
+              // a drifted carry-over's notice above must stay readable.
+              notifyError(
+                `${worktreeLabel(created)} is a full checkout, not a copy-on-write clone (Settings → Git → Copy-on-write worktrees: Off stops trying)`,
+                created.git_cow.fallback,
+              );
+            }
             // Newest first, in the section it was created into. Unplaced rows sort
             // last (`WT_ORDER`), so a new checkout used to appear at the bottom of
             // a long lane — furthest from the "＋" that was just clicked, and
@@ -8394,7 +8413,8 @@ function AppInner(props: {
             setActiveWtKey(String(created.id));
             closeDialog();
             // The prompt was never sent anywhere; keep the draft for a retry.
-            if (created.outfit?.error) return { keepDraft: true };
+            if (created.outfit?.error || created.git_cow?.post_checkout_error)
+              return { keepDraft: true };
           }}
         />
       )}

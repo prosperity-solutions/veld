@@ -81,6 +81,10 @@ mod file_pane;
 #[path = "changes.rs"]
 mod changes;
 
+/// Creating worktrees as git-cow copy-on-write clones (`worktree.gitCow`).
+#[path = "git_cow.rs"]
+mod git_cow;
+
 /// outfit profiles for new worktrees: whether they are in play, and pinning one.
 #[path = "outfit.rs"]
 mod outfit;
