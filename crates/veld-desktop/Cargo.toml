@@ -1,0 +1,62 @@
+[package]
+name = "veld-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+description = "Veld Desktop's native shell: GPUI windows around Chromium Embedded Framework browsers"
+# The auto-discovered `src/bin/*` would name the helper after its file; spell
+# both targets out so the helper's name is the one the bundle scripts copy.
+autobins = false
+
+# Its own workspace, and the root `Cargo.toml` excludes it. GPUI and CEF bring a
+# ~145 MB Chromium download at build time, cmake and ninja, and GUI system
+# libraries; the CLI's cross-target release build and `cargo test --workspace`
+# must not pay for any of that. The rules worth testing everywhere live in
+# `veld-desktop-core`, which *is* in the root workspace and which this crate
+# depends on by path.
+[workspace]
+
+[lib]
+name = "veld_desktop"
+path = "src/lib.rs"
+
+# The browser process: GPUI owns the app and the windows, CEF the browsers.
+[[bin]]
+name = "veld-desktop"
+path = "src/main.rs"
+
+# The CEF subprocesses (GPU, renderer, plugin, alerts). A separate binary, not
+# a mode of the main one, because on macOS each must be its own `.app` bundle
+# inside the framework directory and the sandbox has to start before anything
+# else in the process does.
+[[bin]]
+name = "veld-desktop-helper"
+path = "src/bin/helper.rs"
+
+[dependencies]
+veld-desktop-core = { path = "../veld-desktop-core" }
+
+# `runtime_shaders`: compile the Metal shaders when the app starts, so building
+# does not need the full Xcode Metal toolchain.
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+# The sandbox stays on: Electron sandboxed every renderer and we keep that. No
+# default features, because the defaults pull the `cef-dll-sys` download in a
+# way the bundle scripts here would then have to undo.
+cef = { version = "158.0.0", default-features = false, features = ["sandbox"] }
+raw-window-handle = "0.6"
+futures = "0.3"
+serde_json = "1"
+url = "2"
+# Plain-HTTP loopback probe of /api/health. No TLS: the daemon is on the same
+# machine and speaks http, and a TLS stack here would be build weight for a
+# request that never leaves the host.
+ureq = { version = "2", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"

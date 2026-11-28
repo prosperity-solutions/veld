@@ -711,6 +711,27 @@ dev-desktop-embedded: desktop-deps
 desktop: desktop-deps
     cd desktop && npm start
 
+# Native (GPUI + CEF) shell, built and ad-hoc signed into
+# crates/veld-desktop/target/bundle/, against the installed daemon's /ide. A
+# separate cargo workspace (see the `exclude` in Cargo.toml), so it is not part
+# of `just check`. The first build downloads CEF (~145 MB); CEF_PATH skips that.
+desktop-native:
+    bash crates/veld-desktop/scripts/bundle-macos.sh
+    open "crates/veld-desktop/target/bundle/Veld Native.app"
+
+# Native shell straight at the dev daemon's embedded /ide — start `just
+# dev-daemon` first. The binary is run directly (not through `open`) so the
+# environment reaches it.
+dev-desktop-native:
+    bash crates/veld-desktop/scripts/bundle-macos.sh
+    {{clear_stack_env}} VELD_DESKTOP_URL=http://127.0.0.1:{{dev_daemon_port}} "crates/veld-desktop/target/bundle/Veld Native.app/Contents/MacOS/Veld Native"
+
+# Boot the native shell on a data: URL and quit through the real shutdown path.
+# Never touches a daemon; prints LOADED and QUIT clean, exits non-zero otherwise.
+desktop-native-selftest:
+    bash crates/veld-desktop/scripts/bundle-macos.sh
+    "crates/veld-desktop/target/bundle/Veld Native.app/Contents/MacOS/Veld Native" --selftest --use-mock-keychain "data:text/html,<h1>veld</h1>"
+
 # --- Licenses ---
 
 # Regenerate THIRD-PARTY-LICENSES.md from the current dependency tree.

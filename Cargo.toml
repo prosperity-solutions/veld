@@ -12,6 +12,8 @@ members = [
     "crates/veld-desktop-core",
 ]
 resolver = "2"
+# GPUI + CEF: its own workspace, see crates/veld-desktop/Cargo.toml.
+exclude = ["crates/veld-desktop"]
 
 [workspace.package]
 version = "16.89.3"
