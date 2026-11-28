@@ -12,6 +12,10 @@ serde = { workspace = true }
 # `raw_value`: `windows.json` is rewritten with other bases' entries byte for byte
 # and with each record's keys in the order the Electron app wrote them.
 serde_json = { workspace = true, features = ["raw_value"] }
+# WHATWG URL parsing, so origins and `mailto:` links are read the way the JS
+# `URL` class the Electron shell used reads them (host lowercasing, default
+# ports, opaque paths) rather than by a hand-rolled approximation.
+url = "2"
 
 # `kill(pid, 0)`: is a `main-<pid>` / `dev-<pid>` base's process still running.
 [target.'cfg(unix)'.dependencies]
