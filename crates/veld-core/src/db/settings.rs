@@ -38,7 +38,8 @@ use serde_json::Value;
 
 use super::settings_catalog::{
     CLAUDE_INTEGRATIONS, CURSOR_STYLES, Choice, DOCK_BADGE_STYLES, GIT_CREATE_SOURCES,
-    MARKER_STYLES, OUTFIT_REQUIRED, UPDATE_FREQUENCIES, WORKTREE_NEW_MODES, WORKTREE_STORAGE_MODES,
+    MARKER_STYLES, OUTFIT_REQUIRED, UPDATE_FREQUENCIES, WORKTREE_GIT_COW_MODES, WORKTREE_NEW_MODES,
+    WORKTREE_STORAGE_MODES,
 };
 use super::{Db, DbError, now_str};
 
@@ -83,6 +84,41 @@ impl GitCreateSource {
     /// [`Self::ALL`].
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|src| src.as_str() == s)
+    }
+}
+
+/// Whether a new worktree is created with git-cow — the `worktree.gitCow` setting.
+///
+/// `Auto` clones the checkout copy-on-write from a template with
+/// [git-cow](https://github.com/gabrielkoerich/git-cow) when the binary is
+/// installed, and runs plain `git worktree add` when it is not. `Off` always runs
+/// plain git. Veld never installs git-cow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitCowMode {
+    #[default]
+    Auto,
+    Off,
+}
+
+impl GitCowMode {
+    /// Every mode this binary understands; the validator and the reader both
+    /// derive from it, for the reason [`GitCreateSource::ALL`] gives.
+    pub const ALL: &'static [GitCowMode] = &[Self::Auto, Self::Off];
+
+    pub const AUTO: &'static str = "auto";
+    pub const OFF: &'static str = "off";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => Self::AUTO,
+            Self::Off => Self::OFF,
+        }
+    }
+
+    /// The inverse of [`Self::as_str`], exhaustive by construction over
+    /// [`Self::ALL`].
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == s)
     }
 }
 
@@ -776,6 +812,7 @@ pub enum SettingKey {
     OutfitRequired,
     WorktreeStorageMode,
     WorktreeStorageDir,
+    WorktreeGitCow,
     FocusModeEnabled,
     FocusModeSuppressBell,
     FocusModeSuppressToasts,
@@ -845,6 +882,7 @@ impl SettingKey {
         Self::OutfitRequired,
         Self::WorktreeStorageMode,
         Self::WorktreeStorageDir,
+        Self::WorktreeGitCow,
         // ── Terminal › Appearance ────────────────────────────────────────────
         Self::TerminalFontSize,
         Self::TerminalFontFamily,
@@ -996,6 +1034,7 @@ impl SettingKey {
             Self::OutfitRequired => "outfit.required",
             Self::WorktreeStorageMode => "worktree.storageMode",
             Self::WorktreeStorageDir => "worktree.storageDir",
+            Self::WorktreeGitCow => "worktree.gitCow",
             Self::FocusModeEnabled => "focus.enabled",
             Self::FocusModeSuppressBell => "focus.suppressBell",
             Self::FocusModeSuppressToasts => "focus.suppressToasts",
@@ -1086,6 +1125,7 @@ impl SettingKey {
             "outfit.required" => Self::OutfitRequired,
             "worktree.storageMode" => Self::WorktreeStorageMode,
             "worktree.storageDir" => Self::WorktreeStorageDir,
+            "worktree.gitCow" => Self::WorktreeGitCow,
             "focus.enabled" => Self::FocusModeEnabled,
             "focus.suppressBell" => Self::FocusModeSuppressBell,
             "focus.suppressToasts" => Self::FocusModeSuppressToasts,
@@ -1551,6 +1591,8 @@ impl SettingKey {
             // coerced, same reason as `GitCreateFrom` just above: the daemon acts
             // on this directly in `create_worktree`.
             Self::WorktreeStorageMode => one_of(value, WORKTREE_STORAGE_MODES).ok_or_else(bad)?,
+            // Whether `create_worktree` clones with git-cow. Same reason again.
+            Self::WorktreeGitCow => one_of(value, WORKTREE_GIT_COW_MODES).ok_or_else(bad)?,
             // A filesystem path, not a hostname or a CSS value — the two other
             // free-text keys in this file bound their characters because of where
             // the string is interpolated (a search URL, a stylesheet rule). This
@@ -2196,6 +2238,9 @@ pub fn defaults() -> BTreeMap<String, Value> {
         // Empty: meaningless in `sibling` mode, and in `custom` mode it is "chosen
         // custom but no folder yet" — see `WorktreeStorageDir`'s validator.
         (SettingKey::WorktreeStorageDir, Value::from("")),
+        // Use git-cow whenever it is installed: a machine without it gets plain
+        // `git worktree add`, so the default costs nothing where it does not apply.
+        (SettingKey::WorktreeGitCow, Value::from(GitCowMode::AUTO)),
         // Off. Focus mode is something a user turns on for a stretch of work, not
         // a standing posture — an install that silently suppressed its own bell
         // and banners from the first run would look like a notification bug, not
@@ -2771,6 +2816,18 @@ impl Db {
             .ok()
             .flatten()
             .and_then(|v| v.as_str().and_then(GitCreateSource::parse))
+            .unwrap_or_default()
+    }
+
+    /// Whether new worktrees are created with git-cow (`worktree.gitCow`).
+    ///
+    /// Read by the daemon's `create_worktree`; anything not a stored valid value
+    /// reads as the default, [`GitCowMode::Auto`].
+    pub fn git_cow_mode(&self) -> GitCowMode {
+        self.setting(&SettingKey::WorktreeGitCow)
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_str().and_then(GitCowMode::parse))
             .unwrap_or_default()
     }
 

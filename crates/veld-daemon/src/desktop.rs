@@ -24,6 +24,7 @@ use veld_core::db::{
 };
 use veld_core::user_path::cached_user_path;
 
+use super::git_cow;
 use super::repo_fingerprint;
 
 use super::management::{check_csrf, is_safe_identifier, open_db, validate_run_name};
@@ -1630,6 +1631,13 @@ fn git_signals_for(id: i64, path: &str) -> Option<WorktreeGitSignals> {
 /// (It was `sync_repo_worktrees` that answered this before the two halves were
 /// split; that function's own `Err` is a *database* failure, which is now
 /// deliberately not what `available` reports.)
+///
+/// **git-cow templates are skipped as well**: detached, linked checkouts under a
+/// `.git-cow` directory. git-cow registers its template as a worktree so that a
+/// clone of it is a valid checkout, but nobody works in it — it would otherwise
+/// sit in the rail, be offered for cleanup, and vote on the base directory new
+/// worktrees go to. A template `cow.base` put elsewhere is caught by its lock
+/// file instead, in [`hide_git_cow_templates`]; that needs the filesystem.
 fn parse_worktree_list(porcelain: &str) -> Vec<DiscoveredWorktree> {
     let mut out = Vec::new();
     let mut first = true;
@@ -1657,6 +1665,9 @@ fn parse_worktree_list(porcelain: &str) -> Vec<DiscoveredWorktree> {
         // block does not promote the next worktree to main.
         let is_main = std::mem::take(&mut first);
         if bare || prunable {
+            continue;
+        }
+        if detached && !is_main && git_cow::is_template(path) {
             continue;
         }
         let branch = if detached {
@@ -1687,6 +1698,24 @@ fn parse_prunable_paths(porcelain: &str) -> Vec<String> {
         .filter_map(|block| block.lines().find_map(|l| l.strip_prefix("worktree ")))
         .map(str::to_owned)
         .collect()
+}
+
+/// The checkouts a `git worktree list --porcelain` answer lists, as Veld stores
+/// them: parsed, canonicalized, and without git-cow's templates. The one way to
+/// read that answer, so no listing gets the parser's half of the template rule
+/// without the lock-file half.
+fn listed_worktrees(porcelain: &str) -> Vec<DiscoveredWorktree> {
+    hide_git_cow_templates(canonicalize_discovered(parse_worktree_list(porcelain)))
+}
+
+/// Drop the detached checkouts git-cow keeps a lock file beside: its templates,
+/// wherever a repository's `cow.base` put them. The rest of the rule is in
+/// [`parse_worktree_list`].
+fn hide_git_cow_templates(mut discovered: Vec<DiscoveredWorktree>) -> Vec<DiscoveredWorktree> {
+    discovered.retain(|d| {
+        d.is_main || d.branch != "(detached)" || !git_cow::has_template_lock(FsPath::new(&d.path))
+    });
+    discovered
 }
 
 /// Canonicalize discovered worktree paths before storing them. Git porcelain
@@ -1733,7 +1762,7 @@ async fn discover_worktrees(
         .await
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok((
-        canonicalize_discovered(parse_worktree_list(&porcelain)),
+        listed_worktrees(&porcelain),
         parse_prunable_paths(&porcelain),
     ))
 }
@@ -2407,6 +2436,10 @@ struct CreatedWorktreeView {
     /// Present only for a create that was asked to wear an outfit profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     outfit: Option<OutfitReport>,
+    /// Present only when git-cow was used (`worktree.gitCow`), including when it
+    /// fell back to plain git.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git_cow: Option<git_cow::Report>,
 }
 
 /// What pinning the new checkout to its outfit profile did. Reported rather than
@@ -4524,7 +4557,7 @@ async fn import_repo(Json(body): Json<ImportBody>) -> Result<Json<RepoView>, Api
         })?;
     // Same normalization as sync-on-refresh — an import must not store raw
     // paths that the first refresh would then churn into canonical ones.
-    let discovered = canonicalize_discovered(parse_worktree_list(&porcelain));
+    let discovered = listed_worktrees(&porcelain);
     let prunable = parse_prunable_paths(&porcelain);
     let Some(main) = discovered.iter().find(|w| w.is_main) else {
         return Err(err(
@@ -4737,20 +4770,23 @@ async fn create_worktree(
         .await?;
         let state = super::outfit::state_for(FsPath::new(&root)).await;
         check_outfit(&state, profile)?;
-        // **Detached**, like a hand-off: a window that reloads mid-create drops this
-        // handler's future, and between `git worktree add` and the pin that would
-        // leave a checkout silently wearing the clone's profile instead.
-        return tokio::spawn(create_checkout(body))
-            .await
-            .map_err(|e| {
-                err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("the create failed partway ({e}) — check the rail before retrying"),
-                )
-            })?
-            .map(Json);
     }
-    create_checkout(body).await.map(Json)
+    // **Detached**, like a hand-off: a window that reloads mid-create drops this
+    // handler's future. Between `git worktree add` and the outfit pin that would
+    // leave a checkout silently wearing the clone's profile instead, and a
+    // git-cow create can take minutes (it warms its template from the main
+    // checkout) before its `.next` cleanup, its hook, and the rail's name, marker
+    // and lane.
+    tokio::spawn(create_checkout(body))
+        .await
+        .map_err(|e| {
+            warn!("create worktree task failed: {e}");
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the create failed partway ({e}) — check the rail before retrying"),
+            )
+        })?
+        .map(Json)
 }
 
 /// Refuse an outfit profile that outfit would not apply here, before anything is
@@ -5000,12 +5036,12 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
     }
 
     let path_str = checkout_path.to_string_lossy().into_owned();
-    // The four sources, each resolved to a `git worktree add` argv — plus, for
+    // The four sources, each resolved to what the checkout should be — plus, for
     // a spin-off asked to carry work across, a snapshot taken **before**
     // anything is created, so a checkout that cannot be captured (mid-merge,
     // sparse) is refused with nothing on disk to clean up.
     let mut captured: Option<CapturedWork> = None;
-    let git_args: Vec<String> = match source {
+    let spec: git_cow::CreateSpec = match source {
         CreateFrom::NewBranch {
             start_point: Some(sp),
         } => {
@@ -5029,15 +5065,12 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
                     format!("this repo has no branch or commit named {sp}"),
                 ));
             }
-            vec![
-                "worktree".into(),
-                "add".into(),
-                "-b".into(),
-                body.branch.clone(),
-                "--".into(),
-                path_str.clone(),
-                sp.clone(),
-            ]
+            git_cow::CreateSpec {
+                new_branch: Some(body.branch.clone()),
+                path: path_str.clone(),
+                start: Some(sp.clone()),
+                track: false,
+            }
         }
         CreateFrom::NewBranch { start_point: None } => {
             // Born-current create (`git.createFrom = "origin"`, the default):
@@ -5057,29 +5090,23 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
             } else {
                 None
             };
-            let mut a = vec![
-                "worktree".into(),
-                "add".into(),
-                "-b".into(),
-                body.branch.clone(),
-                "--".into(),
-                path_str.clone(),
-            ];
-            // `git worktree add -b <branch> <path> <start-point>`. The new
-            // branch tracks `origin/<default>` as its upstream, which is what
-            // makes a later staleness check against the base well-defined.
-            if let Some(sp) = start_point {
-                a.push(sp);
+            // `git worktree add -b <branch> <path> <start-point>`. Plain git
+            // leaves the new branch tracking `origin/<default>` (git's own
+            // `branch.autoSetupMerge` default for a remote start point); a branch
+            // git-cow creates tracks nothing — see `CreateSpec::cow_args`.
+            git_cow::CreateSpec {
+                new_branch: Some(body.branch.clone()),
+                path: path_str.clone(),
+                start: start_point,
+                track: false,
             }
-            a
         }
-        CreateFrom::LocalBranch => vec![
-            "worktree".into(),
-            "add".into(),
-            "--".into(),
-            path_str.clone(),
-            body.branch.clone(),
-        ],
+        CreateFrom::LocalBranch => git_cow::CreateSpec {
+            new_branch: None,
+            path: path_str.clone(),
+            start: Some(body.branch.clone()),
+            track: false,
+        },
         CreateFrom::RemoteBranch { remote_ref } => {
             // Fetch the ref's own remote first, for the same born-current
             // reason `NewBranch` fetches: a checkout of `origin/feat/x` should
@@ -5119,16 +5146,12 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
             // `--track` states the intent rather than relying on
             // `branch.autoSetupMerge`'s default, so the new branch has a
             // well-defined upstream whatever the user's git config says.
-            vec![
-                "worktree".into(),
-                "add".into(),
-                "--track".into(),
-                "-b".into(),
-                body.branch.clone(),
-                "--".into(),
-                path_str.clone(),
-                remote_ref.clone(),
-            ]
+            git_cow::CreateSpec {
+                new_branch: Some(body.branch.clone()),
+                path: path_str.clone(),
+                start: Some(remote_ref.clone()),
+                track: true,
+            }
         }
         CreateFrom::Worktree {
             from_path,
@@ -5178,18 +5201,19 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
                     .await
                     .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, e))?
             };
-            vec![
-                "worktree".into(),
-                "add".into(),
-                "-b".into(),
-                body.branch.clone(),
-                "--".into(),
-                path_str.clone(),
-                head,
-            ]
+            git_cow::CreateSpec {
+                new_branch: Some(body.branch.clone()),
+                path: path_str.clone(),
+                start: Some(head),
+                track: false,
+            }
         }
     };
-    let git_refs: Vec<&str> = git_args.iter().map(String::as_str).collect();
+    let tool = git_cow::select(
+        db.git_cow_mode(),
+        std::env::var("GIT_COW").ok().as_deref(),
+        git_cow::find(&cached_user_path().await, std::env::home_dir().as_deref()),
+    );
     // Out of the rail until the outfit is on: the poll lists a checkout as soon as
     // git registers it, and a terminal opened there in between would start under
     // the clone's default profile and then have its files swapped underneath it.
@@ -5207,17 +5231,36 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
     let remembered = db
         .remember_adopted_path(&repo_root, &adopted_path)
         .map_err(write_err)?;
-    if let Err(e) = git(&repo_root, &git_refs).await {
-        // Only what this call recorded: a path already there belongs to a checkout
-        // git still has registered (an unmounted volume refuses the add as "missing
-        // but already registered"), and forgetting it would undo the user's adoption.
-        if remembered {
-            if let Err(e) = db.forget_adopted_path(&adopted_path) {
-                warn!("create worktree: could not forget {adopted_path}: {e}");
-            }
+    let added = match &tool {
+        git_cow::CreateTool::Git => {
+            let args = spec.git_args();
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            git(&repo_root, &refs).await.map(|_| None)
         }
-        return Err(err(StatusCode::UNPROCESSABLE_ENTITY, e));
-    }
+        git_cow::CreateTool::Cow { bin } => git_cow::add(
+            bin,
+            &repo_root,
+            &checkout_path,
+            &project_slug(&repo_root),
+            &spec,
+        )
+        .await
+        .map(Some),
+    };
+    let cow_report = match added {
+        Ok(report) => report,
+        Err(e) => {
+            // Only what this call recorded: a path already there belongs to a checkout
+            // git still has registered (an unmounted volume refuses the add as "missing
+            // but already registered"), and forgetting it would undo the user's adoption.
+            if remembered {
+                if let Err(e) = db.forget_adopted_path(&adopted_path) {
+                    warn!("create worktree: could not forget {adopted_path}: {e}");
+                }
+            }
+            return Err(err(StatusCode::UNPROCESSABLE_ENTITY, e));
+        }
+    };
 
     // Reproduce the source's uncommitted work, now that there is a clean
     // checkout at its HEAD to reproduce it into.
@@ -5341,6 +5384,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
         worktree: view,
         carry_over,
         outfit,
+        git_cow: cow_report,
     })
 }
 
@@ -5663,6 +5707,29 @@ async fn record_handoff(
             ),
         ));
     }
+    // Same rule for a hook that failed after a git-cow clone: plain `git worktree
+    // add` would have refused the create over it, and the hook is what puts a
+    // fresh checkout in the clone's default outfit profile, among other things.
+    if let Some(error) = created
+        .git_cow
+        .as_ref()
+        .and_then(|r| r.post_checkout_error.as_deref())
+    {
+        let path = created.worktree.worktree.path.clone();
+        let started = if prompt.is_some() {
+            " No agent was left waiting in it."
+        } else {
+            ""
+        };
+        return Err(super::file_pane::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "post_checkout_failed",
+            format!(
+                "created {path} with git-cow, but its post-checkout hook failed.{started} \
+                 It said:\n{error}"
+            ),
+        ));
+    }
     let Some(prompt) = prompt else {
         return Ok(created);
     };
@@ -5670,6 +5737,7 @@ async fn record_handoff(
     let worktree_id = created.worktree.worktree.id;
     let session_id = uuid::Uuid::new_v4().to_string();
     let carry_over = created.carry_over;
+    let git_cow = created.git_cow;
     let outfit = created.outfit;
     let (session, text) = (session_id.clone(), prompt.clone());
     let (view, autostart) = crate::offload::blocking(move || {
@@ -5750,6 +5818,7 @@ async fn record_handoff(
         worktree: view,
         carry_over,
         outfit,
+        git_cow,
     })
 }
 
@@ -7648,6 +7717,58 @@ mod tests {
     }
 
     #[test]
+    fn porcelain_parsing_hides_git_cow_templates() {
+        let out = "worktree /repo\nHEAD abc\nbranch refs/heads/main\n\n\
+                   worktree /repo/.claude/worktrees/.git-cow/template\nHEAD abc\ndetached\n\n\
+                   worktree /wts/.git-cow/repo\nHEAD abc\ndetached\n\n\
+                   worktree /wts/spike\nHEAD 123\ndetached\n\n\
+                   worktree /wts/.git-cow/on-branch\nHEAD 123\nbranch refs/heads/b\n";
+        let wts = parse_worktree_list(out);
+        let paths: Vec<_> = wts.iter().map(|w| w.path.as_str()).collect();
+        // A plain detached checkout and a branch that merely lives under
+        // `.git-cow` are somebody's work, not templates.
+        assert_eq!(paths, ["/repo", "/wts/spike", "/wts/.git-cow/on-branch"]);
+    }
+
+    #[test]
+    fn porcelain_parsing_never_hides_the_main_checkout() {
+        let out = "worktree /x/.git-cow/repo\nHEAD abc\ndetached\n\n\
+                   worktree /wts/a\nHEAD abc\nbranch refs/heads/a\n";
+        let wts = parse_worktree_list(out);
+        assert_eq!(wts.len(), 2);
+        assert!(wts[0].is_main);
+    }
+
+    #[test]
+    fn a_detached_checkout_with_a_git_cow_lock_is_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tpl = tmp.path().join("base");
+        let spike = tmp.path().join("spike");
+        std::fs::create_dir(&tpl).unwrap();
+        std::fs::create_dir(&spike).unwrap();
+        std::fs::write(tmp.path().join(".base.lock"), "").unwrap();
+        std::fs::write(tmp.path().join(".main.lock"), "").unwrap();
+        let wt = |path: &std::path::Path, branch: &str, is_main| DiscoveredWorktree {
+            path: path.to_string_lossy().into_owned(),
+            branch: branch.to_owned(),
+            is_main,
+        };
+        let kept = hide_git_cow_templates(vec![
+            wt(&tmp.path().join("main"), "(detached)", true),
+            wt(&tpl, "(detached)", false),
+            wt(&spike, "(detached)", false),
+        ]);
+        let kept: Vec<_> = kept.iter().map(|w| w.path.clone()).collect();
+        assert_eq!(
+            kept,
+            [
+                tmp.path().join("main").to_string_lossy().into_owned(),
+                spike.to_string_lossy().into_owned()
+            ]
+        );
+    }
+
+    #[test]
     fn porcelain_parsing_skips_a_prunable_main_without_promoting() {
         // Same rule as the bare case: consuming `first` before the skip is what
         // stops the next worktree inheriting main-ness.
@@ -9044,6 +9165,7 @@ mod tests {
                 worktree: super::wt_view(7, false, vec![]),
                 carry_over: None,
                 outfit: None,
+                git_cow: None,
             };
             let json = serde_json::to_value(&view).expect("the response must serialize");
             let obj = json.as_object().expect("an object");

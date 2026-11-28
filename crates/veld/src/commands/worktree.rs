@@ -29,7 +29,8 @@
 //!   (`--outfit`), the one named is not offered here, or outfit cannot apply one.
 //!   Nothing was created.
 //! - `8` — the worktree was created, but outfit could not put it in the profile
-//!   asked for, so no agent was left waiting in it. The message says how to fix it.
+//!   asked for, or git-cow made it and its post-checkout hook failed, so no agent
+//!   was left waiting in it. The message says why.
 
 use std::io::Read as _;
 
@@ -58,7 +59,8 @@ pub enum WorktreeCommand {
     /// worktree Veld knows, 4 no such group, 5 no such agent pane, 6 it may exist
     /// without everything asked for — check the rail rather than retrying, 7 an
     /// outfit profile is needed or the one named is not offered (nothing created),
-    /// 8 created but its outfit could not be applied, so no agent waits in it.
+    /// 8 created but its outfit could not be applied, or git-cow made it and its
+    /// post-checkout hook failed, so no agent waits in it.
     #[command(group(clap::ArgGroup::new("first").args(["prompt", "prompt_file"]).multiple(false)))]
     New {
         /// The branch to create.
@@ -363,7 +365,9 @@ pub(crate) fn exit_for(code: Option<&str>) -> i32 {
         Some("no_agent" | "unknown_agent" | "not_a_pane" | "cannot_resume") => 5,
         Some(NO_ANSWER | "created_unrecorded") => 6,
         Some("outfit_required" | "unknown_outfit" | "outfit_unavailable") => 7,
-        Some("outfit_failed") => 8,
+        // Created, but not set up the way a plain create would have been: no
+        // agent waits in it either way.
+        Some("outfit_failed" | "post_checkout_failed") => 8,
         Some("main_checkout" | "already_named") => 9,
         _ => 1,
     }
@@ -387,6 +391,9 @@ fn report(body: &serde_json::Value, json: bool) {
         );
     } else {
         eprintln!("Created {name} at {path}.");
+    }
+    if let Some(why) = body["git_cow"]["fallback"].as_str() {
+        eprintln!("It is a full checkout, not a copy-on-write clone: {why}");
     }
     if json {
         let agent = body["handoff"]["pane"]
@@ -420,8 +427,9 @@ pub(crate) const NO_ANSWER: &str = "no_answer";
 /// One `POST /api/handoffs`.
 ///
 /// A generous timeout, unlike the CLI's other daemon calls: creating a checkout
-/// can fetch from the remote first (`git.createFrom = origin`), and writing a
-/// large tree takes a while.
+/// can fetch from the remote first (`git.createFrom = origin`), writing a
+/// large tree takes a while, and git-cow (`worktree.gitCow`) refreshes its
+/// template from the main checkout first — minutes on a large monorepo.
 async fn create(request: &serde_json::Value) -> Result<serde_json::Value, Refusal> {
     send(
         reqwest::Client::new()
@@ -430,7 +438,7 @@ async fn create(request: &serde_json::Value) -> Result<serde_json::Value, Refusa
                 veld_core::instance::daemon_base()
             ))
             .json(request),
-        std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(600),
     )
     .await
 }
@@ -576,6 +584,7 @@ mod tests {
         assert_eq!(exit_for(Some("unknown_outfit")), 7);
         assert_eq!(exit_for(Some("outfit_unavailable")), 7);
         assert_eq!(exit_for(Some("outfit_failed")), 8);
+        assert_eq!(exit_for(Some("post_checkout_failed")), 8);
         // `veld agent restart`, through the same table.
         assert_eq!(exit_for(Some("no_session")), 3);
         assert_eq!(exit_for(Some("no_window")), 4);

@@ -465,6 +465,11 @@ pub(super) const WORKTREE_STORAGE_MODES: &[Choice] = &[
     choice("custom", "Custom location"),
 ];
 
+pub(super) const WORKTREE_GIT_COW_MODES: &[Choice] = &[
+    choice("auto", "When git-cow is installed (default)"),
+    choice("off", "Never"),
+];
+
 pub(super) const LOG_TIME_ZONES: &[Choice] = &[choice("local", "Local time"), choice("utc", "UTC")];
 
 /// How eagerly Veld Desktop offers a new release (`desktop.updateFrequency`).
@@ -1075,6 +1080,31 @@ impl SettingKey {
                     source: RuntimeSource::Directory,
                 },
                 requires: requires_eq("worktree.storageMode", "custom"),
+            },
+
+            Self::WorktreeGitCow => Spec {
+                title: "Copy-on-write worktrees",
+                help: "Auto (default): when git-cow is installed (on PATH or in ~/.cargo/bin), a \
+                       new worktree is a copy-on-write clone of a template checkout, so it \
+                       shares disk with the repository — node_modules and build output \
+                       included — until files change. It starts with a copy of the main \
+                       checkout's gitignored directories (all but hidden tool folders), not \
+                       just dependencies. Without git-cow, or set to Off, Veld runs plain git \
+                       worktree add. A new branch git-cow creates tracks nothing until its \
+                       first git push -u; checking out a remote branch still tracks it. Veld \
+                       never installs git-cow. GIT_COW=0 turns it off too, but only in the \
+                       environment Veld itself was started with — an export in your shell \
+                       profile does not reach a Veld opened from the Dock. Templates are \
+                       hidden from Veld; git worktree list shows them (under a .git-cow \
+                       folder, or wherever the repository's cow.base points), and git worktree remove --force removes \
+                       one.",
+                group: Git,
+                section: None,
+                shape: ValueShape::Text,
+                choices: Choices::Static {
+                    options: WORKTREE_GIT_COW_MODES,
+                },
+                requires: None,
             },
 
             // ── Terminal › Appearance ────────────────────────────────────────
