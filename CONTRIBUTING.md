@@ -42,6 +42,43 @@ local macOS builds are ad-hoc signed only, so one handed to someone else needs
 `xattr -dr com.apple.quarantine` on the other end; only release CI signs with the
 Developer ID, see [docs/macos-signing.md](docs/macos-signing.md)).
 
+### Native shell prerequisites
+
+`crates/veld-desktop` (GPUI + Chromium Embedded Framework) is a second desktop
+shell, built beside the Electron one and not yet released. It is its **own Cargo
+workspace**, excluded from the root one, so `just build`, `just lint` and `just
+test` never touch it and none of the below is needed unless you work on it. Design
+and dev recipes: [desktop/ARCHITECTURE.md](desktop/ARCHITECTURE.md#native-shell-gpui--cef).
+
+- **cmake and ninja**, on both platforms: `cef-dll-sys` builds
+  `libcef_dll_wrapper` with them. macOS: `brew install cmake ninja`.
+- A **~145 MB Chromium download** on the first build. Set `CEF_PATH` to an
+  already-extracted distribution to skip it.
+- **Linux** (Ubuntu 24.04 is what CI builds on): the packages the `desktop-native`
+  job installs, which cover building GPUI, running Chromium and the self-test —
+
+  ```sh
+  sudo apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build pkg-config \
+    libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+    libfontconfig-dev libfreetype-dev libasound2-dev libvulkan-dev libgtk-3-dev \
+    libnss3 libnspr4 libgbm1 libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 \
+    libcups2t64 libdrm2 libpango-1.0-0 libcairo2 \
+    libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+    xvfb xauth mesa-vulkan-drivers libvulkan1 patchelf
+  ```
+
+  `patchelf` is needed by `scripts/bundle-linux.sh`; `xvfb`, `xauth` and
+  `mesa-vulkan-drivers` only by the headless self-test. On Ubuntu 23.10+ the
+  Chromium sandbox also needs the AppArmor profile the bundler emits, or
+  `VELD_DESKTOP_NO_SANDBOX=1` on a development machine (see the Linux section of
+  the architecture doc).
+
+```sh
+just desktop-native-selftest   # macOS: bundle, boot on a data: URL, quit, exit 0
+cd crates/veld-desktop && cargo test    # fmt/clippy/test as CI runs them
+```
+
 The workspace has four crates:
 
 | Crate | Description |

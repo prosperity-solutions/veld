@@ -14,6 +14,11 @@ are deliberately **not** part of this foundation. (The command palette, terminal
 panes and isolated browser sessions were also stripped from the foundation, and
 have since shipped — see below.)
 
+A second implementation of the shell, GPUI + Chromium Embedded Framework, is
+built beside the Electron app and not yet released; it has its own section,
+[Native shell (GPUI + CEF)](#native-shell-gpui--cef). Everything outside that
+section describes the Electron app, which is still the one users install.
+
 ## Decision log
 
 | Decision | Choice | Why |
@@ -1649,6 +1654,327 @@ runs typecheck + vitest + build for `ui/`, and for `desktop/` a syntax check, th
 `node --test` suite, the icon drift gate and a packaging build
 (see `.github/workflows/ci.yml`); the Rust build jobs install `ui/` npm deps
 because `veld-daemon`'s build.rs builds the `ui/` package.
+
+## Native shell (GPUI + CEF)
+
+`crates/veld-desktop` is a second implementation of the shell this document
+describes, built **beside** the Electron app and not yet replacing it. It is
+GPUI windows around Chromium Embedded Framework (CEF) browsers, it loads the same
+daemon-served `/ide`, and it exposes the same `window.veldDesktop` object. It is
+built by CI (`desktop-native`) and **not released**: nothing in `release.yml`,
+`install.sh` or `veld self update` knows it exists, and `desktop/` remains the
+app users install. A later swap PR retires `desktop/`; *What the swap PR must
+do* below lists what that PR inherits, because several contracts are still owned
+by the Electron app and the native one deliberately does not touch them.
+
+Two crates, split on one question — *can the rule be tested without a window
+system?*
+
+- `crates/veld-desktop-core` — pure policy and state, in the **root** workspace,
+  so `cargo test --workspace` and every CI platform run its tests. Ported from the
+  testable modules of `desktop/src/` (`validate`, `window_state`, `window_set`,
+  `permissions`, `browser_menu`, `browser_pane`, `accelerators`, `dock_badge`,
+  `tray_menu`, `tray_visibility`, `skew_notice`, `update_policy`, `session_links`,
+  `waiting_screen`, `safe_area`, `base_background`, `focus_steal`,
+  `drag_region`). No GPUI, no Chromium, no I/O beyond the files the shell
+  persists.
+- `crates/veld-desktop` — the app: GPUI, CEF, AppKit/X11. Its **own Cargo
+  workspace**, excluded from the root one. Two binaries: `veld-desktop` (the
+  browser process) and `veld-desktop-helper` (every CEF subprocess).
+
+### Decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| Engine | **CEF for everything**: `/ide` and every browser pane are CEF browsers. Not wry/WKWebView for `/ide` plus something else for panes | The page contract (`window.veldDesktop`) exists because Electron *is* Chromium: panes need CDP emulation, `Page.captureScreenshot`, per-profile cookie jars, find, DevTools. Re-implementing that over WKWebView on macOS and WebKitGTK on Linux would be two different engines with two different gaps, and the pane that renders the user's own dev server is exactly where an engine difference shows up as "works in Electron, blank in native". One engine makes the bridge a re-implementation rather than a translation. Cost: a ~145 MB Chromium download at build time and a bundle roughly the size of Electron's. |
+| Cargo workspace | `crates/veld-desktop` is **its own workspace**; the root `Cargo.toml` has `exclude = ["crates/veld-desktop"]`, and its `Cargo.lock` is committed | GPUI and CEF bring a Chromium download (`cef-dll-sys`), cmake and ninja, and GUI system libraries (Linux: GTK 3, Vulkan, X11, ALSA, fontconfig). The CLI's four-target release build and every `cargo test --workspace` must not pay for any of it. The price is that `just check`, root clippy and the root licence report do not see the native tree — which is what `desktop-native` and the `core` split are for: the rules worth testing everywhere live in `veld-desktop-core`, which *is* in the root workspace. |
+| NSApp and CrAppProtocol | On macOS the process **adds `isHandlingSendEvent` / `setHandlingSendEvent:` / a `sendEvent:` override to GPUI's `GPUIApplication` class at runtime**, adopts `CrAppProtocol`, `CrAppControlProtocol` and `CefAppProtocol`, and instantiates `NSApp` as that class before `cef::initialize` (`platform/mac/nsapp.rs`) | Chromium asserts that the application object tracks whether it is inside `sendEvent:`. GPUI creates its own `NSApplication` subclass in a constructor, so the only place left to satisfy CEF is that class. It is a runtime patch rather than a fork of GPUI because GPUI is a dependency we pin, not a tree we carry. Found in the spike that preceded the crate and fatal if skipped. |
+| Message loop | **`external_message_pump = 1`**, driven from GPUI's foreground executor (`pump.rs`): CEF's `on_schedule_message_pump_work` requests (newest delayed request supersedes older ones) plus a ~30 Hz fallback tick | AppKit's loop and Chromium's both want the main thread. `multi_threaded_message_loop` is not available on macOS and `do_message_loop_work` in a tight loop spins a core; the external pump is CEF's own answer. The fallback exists because a request can be lost across the threads it travels through, and a browser that stops being pumped looks exactly like a frozen app. |
+| Quit | **`[NSApp stop:]`, then `cef::shutdown()` in `main`** — never `terminate:` → `exit()`. `applicationShouldTerminate:` is added to GPUI's delegate and answers `NSTerminateCancel`, turning every `terminate:` (Cmd+Q, Dock → Quit, logout) into the shell's quit sequence; SIGTERM raises a flag the 50 ms tick turns into the same sequence | `/ide` keeps state in `localStorage` (a detached window's layouts, the browser-session registry), and DOM storage is flushed by CEF's own shutdown. An `exit()` without `cef::shutdown()` loses it, and with it the layouts the shells survive by. The sequence closes every browser, waits for each `on_before_close` (5 s cap), stops the AppKit loop so `Application::run` returns, pumps for a further 500 ms, then shuts CEF down. SIGTERM matters because `veld self update` ends the running app with a polite Apple Event and then SIGTERM; the default action would skip the flush. |
+| Sandbox | **On**, everywhere (`features = ["sandbox"]`, `no_sandbox: 0`). The one exception is a Linux development escape hatch, `VELD_DESKTOP_NO_SANDBOX=1`, which logs that the sandbox is off | Electron sandboxed every renderer and this keeps that. A shell that renders arbitrary dev-server pages and third-party sites with the sandbox off is a regression no feature buys back. On Linux it costs an AppArmor profile (below). |
+| Bridge authorisation | **By registered browser, main frame and origin — all three, on every request, with no caching** (`bridge::authorise`) | CEF has no isolated world: `cefQuery` is a global the page can call with any channel name. So the protection is the dispatch, not the page. A request is answered only if its browser is a registered `/ide` browser, the frame is the main frame, and the frame's *current* origin equals the daemon's; a frame can navigate between two requests, so nothing is remembered. The channel table is the list of capabilities, as `ipcMain.handle` only answering registered names was. The window a call is about comes from the registry, never from the payload. Browser panes are never registered, and the renderer injects `veldDesktop` only into a browser created with the `ide` role, so a pane has neither the object nor `cefQuery`. |
+| `sendSync` | **A synchronous same-origin XHR** to `GET /__veld_desktop/sync/<name>` that the browser process intercepts (`RequestHandler::get_resource_request_handler`) and answers from shell state, for registered `/ide` browsers' main frames only | `seed`, `fullscreen` and `zoom` must be true in the page's first render (a seed arriving one tick late reads as "these shells are orphans"). CEF has no `sendSync`. Baking values into the browser at creation was rejected: a renderer process can be swapped under a page and a baked value would replay stale. Any other browser asking that path gets the daemon's ordinary 404, and the origin is compared as well as the path. |
+| `?shell=electron` | The URL keeps **`shell=electron`**, not `native` | Released daemons ship a `/ide` that only knows that value, and the frameless top bar keys off it (`shell.ts`). The shell's real identity is `veldDesktop.shell`, which the bridge sets to `"native"` and which nothing in a URL can forge. The layout slot and window kind are never in the URL, for the reason the Pane layout row gives; only `chrome=none` is (it hides UI and grants nothing). |
+| Keychain | The **real keychain** by default (cookie encryption at rest, as Electron had). `--use-mock-keychain` is appended **only** in `--selftest` | Chromium's keychain-backed cookie encryption blocks on a CI machine with no keychain, and shutdown blocks with it. The self-test is the only run that must work there, and it uses a throwaway profile, so there is nothing to protect. The flag is appended in `cef_host.rs` (`on_before_command_line_processing`, browser process only), not passed by the caller, so a self-test cannot be run without it by accident. |
+| Identity | Bundle id **`dev.veld.desktop.native`**, product name **Veld Native**, data in `~/Library/Application Support/Veld Native` (macOS) / `~/.config/veld-native` (Linux), helper bundles `dev.veld.desktop.native.helper[.gpu\|.renderer\|.plugin\|.alerts]` | So it can sit next to the installed Electron `Veld.app` (`dev.veld.desktop`) without fighting it over LaunchServices, the `veld://` scheme, notifications, TCC grants or the profile directory. The scheme is **not declared** in the bundle unless the bundler is run with `VELD_NATIVE_REGISTER_SCHEME=1`: LaunchServices gives a scheme to whichever bundle registered last, and a development bundle that carried it would take every session link away from the app the user actually runs. The swap PR takes over `dev.veld.desktop` (and must never change it afterwards — see `docs/macos-signing.md`). |
+| Updater | **Deliberately absent.** `veld-desktop-core::update_policy` is ported and tested; no shell code calls it | Nothing native is released, and the CLI handoff (`veld update` / `veld desktop update --app-path …`) replaces `Veld.app`, which is the Electron app. A native updater that existed before there was a release would either update the wrong bundle or offer an update to something no release contains. It lands with the swap PR, against the real artifact. |
+| Window chrome | macOS: transparent title bar, traffic lights at Electron's inset and re-centred as the page zooms, `-webkit-app-region` honoured through `DragHandler::on_draggable_regions_changed` plus a local `NSEvent` monitor. Linux: the native frame | A page-drawn title bar needs a way to drag by it; on macOS that is `performWindowDragWithEvent:` from a mouse-down monitor. On X11 there is no equivalent in reach (the monitor is a no-op there), so a Linux window keeps its OS frame and the UI's top bar is below it. |
+
+### Components
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ veld-desktop (browser process, one per app)                          │
+│   GPUI  — app, windows, menus, dialogs; owns the main thread         │
+│   CEF   — one /ide browser per window + one child browser per pane   │
+│   pump  — CEF's loop driven from GPUI's foreground executor          │
+│   bridge/ + registry — authorise, dispatch, sync reads, pushes       │
+│   windows / app / panes — what the channels do                       │
+└───────────────┬───────────────────────────────┬──────────────────────┘
+                │ spawns, same CEF `App`        │ HTTP, as a browser tab
+┌───────────────▼───────────────┐   ┌───────────▼──────────────────────┐
+│ veld-desktop-helper           │   │ veld-daemon  /ide  /api/health   │
+│  GPU, renderer, utility, …    │   └──────────────────────────────────┘
+│  renderer: injects bridge.js  │
+└───────────────────────────────┘
+```
+
+| Module (`crates/veld-desktop/src/`) | Role |
+|---|---|
+| `lib.rs` | `run_browser_process` / `run_helper_process`: library load, `prepare_process`, CEF `initialize` (external pump, sandbox, per-process `root_cache_path`), the GPUI application, then the quit tail. `--selftest [url]` and `--selftest-pane <url>` are parsed here |
+| `cef_host.rs` | The CEF `App`. **One implementation serves both binaries** on purpose: CEF asks the *process* for its handlers, and the render-process handler (the bridge injection) has to exist in the renderer subprocess, which is the helper |
+| `pump.rs`, `signals.rs`, `commands.rs` | The pump; SIGTERM as a quit request; the queue through which a bridge handler (running inside CEF's pump, with no GPUI context) asks the shell to do window work. A reply therefore describes what the shell *accepted*, which is the contract Electron's `close` / `focus-self` handlers already had |
+| `bridge/` + `bridge.js` + `render.rs` | The trust boundary. `bridge/mod.rs` is pure: `authorise`, the `Dispatch` table, `sync_value`. `bridge/cef.rs` is thin CEF glue (message router, the sync-XHR interceptor, the push message). `bridge/channels.rs` is the channel table. `bridge.js` is the page side; `render.rs` runs in the renderer and decides which context gets it |
+| `registry.rs` | What any thread may ask about browsers and windows: **the UI thread writes, everyone reads, nothing holds a handle.** Resource-request callbacks run on CEF's IO thread and must not touch GPUI or a `Browser` |
+| `shell.rs`, `windows.rs` | The GPUI half: windows, browser layout, the waiting-screen flow, menus, the quit sequence, the 50 ms tick; and the window set — slots, `windows.json`, seed and adopt queue, drag carry, drop routing, cycle-tab, quit latch. The rules are `veld_desktop_core::window_set` |
+| `client.rs`, `guard.rs` | The `/ide` browser's CEF handlers; the pure navigation, popup and download rules behind them |
+| `app.rs`, `daemon.rs` | Notifications, the Dock badge, the menu-bar icon, the version-skew notice and `veld://session/<id>` links; where the daemon is and whether it answers |
+| `panes/` | Embedded browser panes (below) |
+| `platform/{mac,linux}`, `native/{mac,other}` | Attaching CEF windowed children to GPUI windows (AppKit views / X11 windows) and the thin OS layer (pointer position, Dock, tray, notifications). Nothing outside these directories is conditional on the OS |
+
+`--selftest [url]` opens a window on a **throwaway profile**, loads the URL
+(default `about:blank`; the daemon is never contacted), prints `LOADED …`,
+lingers 1.5 s, quits through the real quit path, prints `QUIT clean` and exits 0.
+`--selftest-pane <url>` additionally creates one pane through the bridge's own
+entry points and prints `PANE_LOADED`, `PANE_PLACED` and `PANE_CAPTURE`. A hang is
+the failure mode, so CI runs it under a watchdog.
+
+Profile and slot rules: a **packaged** run (executable inside `…app/Contents/MacOS/`)
+uses the data directory and owns the `main` layout slot. Anything else — `cargo
+run`, an unbundled binary, a self-test — gets a per-process temp profile
+(`veld-native-<pid>`, deleted on a clean exit) and the slot `dev-<pid>`, so a
+development run never shares state or terminals with an installed app. The
+temp profile is also why two development instances do not trip CEF's
+process-singleton lock. A packaged second launch is handed to the first through
+that singleton (`on_already_running_app_relaunch`).
+
+### The page bridge
+
+The contract is `desktop/src/preload.js`: same names, same shapes, same
+feature-detection, so one `/ide` works against both shells and the two update
+independently. A method the native shell does not implement is not removed — it
+resolves to what an older shell's absence would have led the page to — because
+`/ide` has no error boundary and a `TypeError` inside an effect is worse than a
+no-op. At present every preload channel has a handler.
+
+| Electron (`preload.js`, `main.js`) | Native |
+|---|---|
+| `contextBridge.exposeInMainWorld("veldDesktop", …)` | `RenderProcessHandler::on_context_created` evaluates `bridge.js` as a function expression in the **main frame's context only**, when the browser was created with the `ide` role and the frame is at the daemon's origin. The message router's renderer half is attached to that context and no other. The expression's value is the push entry point, so nothing leaks a global |
+| `ipcRenderer.invoke` | `cefQuery` carrying `{channel, payload}`; routed by CEF's message router to `BridgeHandler`, which authorises (browser, main frame, origin), looks the channel up in the table and runs the payload through `veld_desktop_core::validate` |
+| `ipcRenderer.sendSync` (`veld:window:seed`, `…:fullscreen`, `…:zoom`) | Synchronous XHR to `/__veld_desktop/sync/{seed,fullscreen,zoom}` (see the decision row). A fourth read, `dragged-paths`, is native-only |
+| `webContents.send` | A `veld:push` process message `{channel, payload}`; the renderer dispatches to the listeners `bridge.js` registered |
+| `senderFrame` check | The router callback's frame: `is_main()` and origin equal to the daemon's, every time |
+| `webUtils.getPathForFile` | `DragHandler::on_drag_enter` records the file paths of the current OS drag per browser; `pathForFile(file)` asks the `dragged-paths` read and returns the path whose basename equals `file.name` when **exactly one** matches, else `null` (the UI then uploads, as in a browser tab). Looser than Electron, which resolves the exact `File` |
+| `veldDesktop.shell`, `.version` | `"native"`; the CEF version string |
+| `layoutSlot`, `restored` | From the browser's `extra_info` at creation (the slot is derived by the shell, never from a URL) |
+| `-webkit-app-region` | `DragHandler::on_draggable_regions_changed` stores regions per browser; macOS only acts on them (above) |
+| Navigation guard (`will-navigate`, `setWindowOpenHandler`) | `on_before_browse`: a main-frame navigation of an `/ide` browser is allowed only to the daemon origin's **`/ide`** or a URL the shell itself loaded (the waiting page's `data:` URL). Stricter than Electron, which allowed anything on the daemon's origin: the daemon also serves its dashboard and API responses and none of that should run with the bridge. Anything else is cancelled and, for `http`/`https`/`mailto`, handed to the OS. Popups from `/ide` are cancelled and opened externally. A renderer crash reloads |
+| Downloads | Saved to `~/Downloads` under the suggested name, never overwriting and never leaving the folder (`../x` saves as `x`). CEF cancels a download with no handler |
+
+The two caveats worth knowing: CEF gives a page no isolated world, so the
+guarantees above are server-side by construction rather than hidden from the
+page; and a pane's navigations, popups and downloads are governed by the pane
+rules below, not these.
+
+### Browser panes on CEF
+
+`veldDesktop.browser` is present, so `/ide` uses native panes rather than its
+iframe fallback. The page owns every pane's geometry and intent; `panes/` is the
+applier. A pane is a CEF **windowed child browser** stacked above its window's
+`/ide` browser and placed at the rect the page sends, in a per-profile
+`RequestContext` whose `cache_path` sits under the root cache (Electron's
+`persist:` partition). It has no bridge, is never registered as an `/ide`
+browser, and may navigate only to `http`/`https` (the self-test's one `data:`
+page excepted). Panes live in thread-locals on the UI thread and are found by a
+**serial** that is never reused, not by view id: a session switch recreates a view
+under the same id, and the old browser's late callbacks must not land on the new
+one.
+
+Same behaviour, one for one: create/destroy/reset, bounds and visibility (the
+page's rect, the device-pixel-to-point conversion, one call carrying the corner
+radius), navigate/back/forward/reload/stop, title, URL and loading state pushes,
+load and certificate errors (a certificate error is reported and the load
+refused — never trusted), renderer-crash notice, `window.open` / `target=_blank`
+routed up as `veld:browser:open-request` (the UI decides where a tab opens),
+find with match counts, per-profile cookie jars that survive a restart,
+`veld:browser:accelerator` forwarding of the chords a focused pane hands back to
+the app, the focus guard (a page that grabs the keyboard it was not asked for does
+not get it), the permission *prompt flow* in the pane's own chrome, and the
+native right-click menu built from `veld_desktop_core::browser_menu`.
+
+What is **approximated** — it works, by a different mechanism:
+
+- **Device emulation, user agent, touch, media features and the safe-area
+  override** all go over the DevTools protocol (`send_dev_tools_message`:
+  `Emulation.*`), where Electron used `enableDeviceEmulation` for metrics and the
+  UA and CDP only for touch. One applier replaces the others' state on every
+  call. The protocol session CEF opens for the observer is what holds an override,
+  so the observer lives as long as the pane. The pane reports what was achieved
+  (`touchActive`, `mediaActive`, safe-area), not what was asked.
+- **Capture** is `Page.captureScreenshot` as a JPEG data URL; a hidden pane
+  answers `null` and the page keeps its own still.
+- **Clear session** is a job, not a call. Cookies and the HTTP cache have their
+  managers; local storage, IndexedDB, service workers and cache storage go
+  through the DevTools `Storage` domain one origin at a time, and that needs a live
+  browser *in that profile*, so a job may first create a hidden carrier pane. It
+  resolves `true` only once the jar is empty. Origins are known from a per-profile
+  log of committed main-frame URLs, because CEF cannot list them.
+- **Zoom** is Chromium's logarithmic zoom level (`1.2^level`) re-asserted on
+  every committed navigation, since Chromium keeps it per origin.
+- **DevTools** always opens in a window of its own, never docked into the pane's
+  box; *Inspect Element* opens it at the click point.
+- **Page-driven pointer forwarding** (the pane resize drag) works through a local
+  mouse monitor on macOS only.
+- **Pane corner radius** on macOS clips through the CEF view's own layer
+  (`cornerRadius` + `masksToBounds`).
+
+What **fails closed or is a documented gap**:
+
+- **`getDisplayMedia` is always refused.** CEF's media-access callback carries no
+  user-gesture flag, and the core's rule is that a stored *Allow* must never
+  become a script-callable screen capture, which cannot be proven without it. The
+  consequence is visible: a page that screenshots itself through
+  `getDisplayMedia({ preferCurrentTab: true })` — the case the Electron
+  permission policy was written for — does not work in a native pane. Device
+  capture (`getUserMedia`) goes through the policy normally.
+- **No synchronous permission check.** CEF has no counterpart to Electron's
+  `setPermissionCheckHandler`; Chromium answers `navigator.permissions.query()`
+  and `enumerateDevices` labels from its own content settings and veld cannot
+  veto them. The grants that matter sit behind a request that does reach the
+  policy, so a denied capability stays denied; only `query()` can read `prompt`
+  where Electron said `denied`.
+- **Requesting frame unknown on a permission prompt.** Prompts are attributed to
+  the requesting *origin* with `main_frame: false`, which only matters for an
+  origin-less request (the clipboard exemption) and that is refused.
+- **Copy Image** is greyed: CEF gives no call for the bitmap.
+- **Spellcheck suggestions and download-style items** (*Save … As*, *Print*) are
+  not in the menu, by design (see the module doc of `browser_menu`).
+- **Linux:** square pane corners (an X11 child window cannot be clipped without
+  Shape on a window CEF repaints itself) and no pointer forwarding during a resize
+  drag.
+- A **certificate error is never offered a way through.**
+
+### Linux
+
+GPUI is **forced onto X11** (XWayland under Wayland), because a CEF windowed child
+needs an X11 parent: `prepare_process` removes `WAYLAND_DISPLAY` — the variable
+gpui 0.2.2's compositor guess consults before `DISPLAY`, and the one Chromium's
+ozone auto-detection reads in every subprocess. A Wayland session with no
+XWayland (`DISPLAY` unset) gets a warning on stderr; there is no native Wayland
+path.
+
+The Chromium sandbox is on and is the **user-namespace** one: the bundle ships no
+setuid `chrome-sandbox` (and deletes it if present, so it is never picked
+instead). Ubuntu 23.10+ sets `kernel.apparmor_restrict_unprivileged_userns=1`,
+which denies user namespaces to unconfined programs unless a profile allows them,
+so `scripts/bundle-linux.sh` also writes
+`target/bundle/veld-desktop-native.apparmor`: an unconfined profile
+(`flags=(unconfined)`, one rule: `userns,`) attached to the bundled `veld-native`
+and `veld-native-helper` paths (override with `VELD_INSTALL_DIR`). An installer
+places it at `/etc/apparmor.d/veld-desktop-native` and runs `sudo apparmor_parser
+-r`. At startup the app says so when it detects a restricted system it is not
+confined on. `VELD_DESKTOP_NO_SANDBOX=1` turns the sandbox off for a development
+machine where installing the profile is not an option, and logs that it did.
+
+Other Linux differences, all from `native/other.rs`: the OS frame (no page-drawn
+title bar to drag by), no menu-bar icon, no Dock badge (`veld:app:set-badge`
+answers `false`), no global pointer to poll (the shell reads a cursor of `(0, 0)` as "unknown", so
+cross-window tab drags have no position to carry), an empty display list. Notifications work (`notify-rust`, with a click echoed to the page).
+The layout is one flat directory — `veld-native`, `veld-native-helper`, the CEF
+runtime files, `patchelf --set-rpath '$ORIGIN'` on both binaries — because CEF
+re-executes the helper binary (`browser_subprocess_path`) and finds its resources
+beside the main executable. There is no AppImage or `.deb`.
+
+### Local dev
+
+Prerequisites beyond the repo's usual: **cmake and ninja** (`cef-dll-sys` builds
+`libcef_dll_wrapper` with them) and, on Linux, the system packages listed in
+CONTRIBUTING.md → *Native shell prerequisites*. The first build downloads CEF
+(~145 MB) into `crates/veld-desktop/target/`; `CEF_PATH` points `cef-dll-sys` (and
+both bundlers) at an already-extracted distribution instead — on macOS a directory
+holding `Chromium Embedded Framework.framework`, on Linux the distribution itself
+(a directory holding `libcef.so`) or a cache root containing
+`<version>/cef_linux_<arch>/`.
+
+| Recipe | Does |
+|---|---|
+| `just desktop-native` | Bundle `Veld Native.app` (ad-hoc signed, `codesign --verify --deep --strict`) into `crates/veld-desktop/target/bundle/` and `open` it, against the installed daemon's `/ide` |
+| `just dev-desktop-native` | Bundle, then run the binary directly with `VELD_DESKTOP_URL` at the dev daemon (`just dev-daemon` first). Run directly, not through `open`, so the environment reaches it |
+| `just desktop-native-selftest` | Bundle, then `--selftest --use-mock-keychain "data:text/html,<h1>veld</h1>"`: prints `LOADED` and `QUIT clean`, exits non-zero otherwise |
+
+The recipes are macOS-only (they call `bundle-macos.sh`); on Linux run
+`bash crates/veld-desktop/scripts/bundle-linux.sh` and the binary in
+`target/bundle/veld-native/` yourself. None of them is part of `just check` or
+`just test`, because the crate is outside the root workspace; to build and test
+it directly, `cd crates/veld-desktop && cargo test` (clippy with `--all-targets`).
+`VELD_DESKTOP_URL` is the same variable the Electron shell reads. Neither
+bundler launches anything.
+
+### CI
+
+Job `desktop-native` in `.github/workflows/ci.yml`, with its own draft guard (it
+is independent of `desktop`): `cargo fmt --check`, `cargo clippy --all-targets -- -D
+warnings`, `cargo test`, the real bundle, then the self-test. macOS is arm64 only
+(the runner bills 10x and a second arch would test the same code); Linux carries
+the breadth (Ubuntu 24.04, Xvfb, `--disable-gpu`, lavapipe for GPUI). Per leg:
+macOS verifies the ad-hoc signature; Linux checks the AppArmor profile parses,
+lifts `apparmor_restrict_unprivileged_userns` for the throwaway runner (the app
+is **not** given `--no-sandbox`: without that line the self-test fails on "No
+usable sandbox", which is the point), and asserts the shared libraries resolve.
+The Linux CEF distribution is cached under a key naming the pinned CEF release
+(`cef-dist-linux-x64-158.0.6`; bump it with the `cef` crate); macOS caches it with
+`target`. Nothing here uploads an artifact or touches `release.yml`.
+
+### What the swap PR must do
+
+Facts, not a plan: each of these is a contract the Electron app still owns and
+the native one deliberately leaves alone.
+
+- **Bundle id.** `dev.veld.desktop` (Electron) vs `dev.veld.desktop.native`.
+  `install.sh` refuses a replacement whose `CFBundleIdentifier` is not
+  `dev.veld.desktop`, and TCC grants, Login Items and the designated requirement
+  key on it (`docs/macos-signing.md`: never change an identifier). The native
+  bundle's helper ids and `CFBundleName` follow.
+- **Product name and paths.** `Veld Native.app` vs `Veld.app`;
+  `veld-core`'s `setup.rs` looks for a bundle named `Veld.app` (the install
+  directory, then `/Applications`) and `desktop_app_pids` matches processes by the bundle's
+  `Contents/MacOS/` prefix. Data directory `Veld Native` vs the Electron
+  `userData`: a swap has to decide whether to adopt the Electron profile
+  (`windows.json`, the `persist:` session cookie jars, `localStorage` layouts) or
+  start clean.
+- **Artifact names and formats.** Release assets are
+  `veld-desktop-<version>-<os>-<arch>.<ext>` (`.dmg` + `.zip` on macOS, `.AppImage`
+  + `.deb` on Linux, plus `latest-*.yml` and blockmaps). `install.sh` downloads
+  `veld-desktop-${VERSION}-mac-<arch>.zip`. The native bundler produces a bare
+  `.app` and a flat Linux directory; no dmg, zip, AppImage, deb or feed exists.
+- **`install.sh` and the CLI.** The installer, `veld self desktop install|update`,
+  `veld desktop status --json` and `desktop_pref` (`~/.veld/desktop.json`) are all
+  written against the Electron bundle.
+- **`release.yml` signing.** The `desktop` job packages with electron-builder,
+  Developer ID signs and notarizes `dev.veld.desktop`, and verifies the
+  identifier and authority. The native bundler signs ad-hoc only and has no
+  hardened runtime, entitlements or notarization step. CEF's helper apps need
+  their entitlements reviewed when that arrives.
+- **The updater.** `update_policy` is ported and unused. The macOS `"cli"` handoff
+  (the app spawns `veld update` / `veld desktop update` and quits), the Linux
+  AppImage self-update, `capabilities`-based route selection and the previous-update
+  report all live in `desktop/src/` and have no native counterpart.
+- **`veld://` and notifications.** The scheme is declared only under
+  `VELD_NATIVE_REGISTER_SCHEME=1`. Linux has no scheme registration at all.
+- **`THIRD-PARTY-LICENSES.md`.** It is generated from the root workspace, which
+  excludes `crates/veld-desktop`, so the native tree (GPUI, CEF bindings) is not in
+  it, and Chromium's own notices ship inside the CEF distribution rather than in
+  that file. `about.toml` already accepts the two extra licences that tree
+  reaches. A shipped native app needs its licence output regenerated and bundled.
+- **Removing `desktop/`.** Besides the directory: the `desktop-package` and
+  `desktop` jobs in CI and release, `just desktop*` / `dev-desktop*` recipes,
+  `dev-electron` and `scripts/dev/electron.sh` in `veld.json`, the Electron icon
+  generator (`desktop/assets/icon.png` is also what `bundle-macos.sh` builds the
+  native icon from), and — only once no released daemon needs it — the `?shell=electron` value that
+  the page's frameless top bar keys off.
+- **Parity the native shell lacks today:** the `getDisplayMedia` refusal and the
+  Linux and `pathForFile` differences above, no tray or Dock badge on Linux, and
+  no packaged Linux install.
 
 ## Target shape: one app, two modes
 

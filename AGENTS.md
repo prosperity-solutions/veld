@@ -32,8 +32,10 @@ veld/
 │   │   └── ui/            # npm: management UI (React+Mantine), served at /ide
 │   ├── veld-helper/       # Privileged daemon (DNS, Caddy routes)
 │   ├── veld-share/        # Shared P2P transport (iroh) — used by daemon + gateway
-│   └── veld-gateway/      # Public web gateway server (veld network share --web)
-├── desktop/               # Veld Desktop: Electron shell around /ide (ARCHITECTURE.md)
+│   ├── veld-gateway/      # Public web gateway server (veld network share --web)
+│   ├── veld-desktop-core/ # Native desktop shell, pure half: IPC validation, window set, permissions… No GUI, no Chromium. In the root workspace
+│   └── veld-desktop/      # Native desktop shell (GPUI + CEF), unreleased. OWN Cargo workspace, excluded from the root one
+├── desktop/               # Veld Desktop: Electron shell around /ide — the shipped app (ARCHITECTURE.md; the native shell has its own section there)
 ├── website/               # Marketing website (one static HTML page)
 │   ├── index.html         # The whole site (/, single boring page)
 │   ├── llms.txt           # LLM index
@@ -163,6 +165,7 @@ When a change introduces new config fields, CLI flags, subcommands, or user-visi
 | `crates/veld-daemon/ui/src/promotions/content.ts` | **Feature promotions.** Ask, for every change, whether users should be *told* — see [docs/promotions.md](docs/promotions.md). "No" is the expected answer: a promotion interrupts every user once, and the channel is only worth having while opening it is worth their attention. Promote a change that alters how somebody works and that they would not otherwise find; never a fix, a perf win, a flag, or a config field. State the call either way. If you do write one: **the outcome, not the mechanism** — the headline is what the reader can now do or stop doing, not what Veld now displays. *"Walk away from a running agent; the worktree that needs you says so"*, never *"each worktree shows a glyph for its terminals"*. If the sentence reads as true to somebody who will never use the feature, it is describing the product instead of their day. (Not to be confused with `ide.news`, which is how a *project* tells its own team something changed — same vocabulary and same storage, but authored in a repo's `veld.json`, not here) |
 | `docs/signing-key-rotation.md` | **Org signing key rotation.** The runbook for replacing the ed25519 key the privileged helper verifies against. Touch it whenever `crates/veld-core/src/signing.rs`'s key lists, `veld-sign`'s flags, or `release.yml`'s signing step change — it is the operating manual for a mechanism that runs in production **once**, under pressure, possibly not by its author, and where the failure mode is every privileged install refusing every future release |
 | `docs/macos-signing.md` | **macOS Developer ID signing.** The runbook for the certificate, the notary key and the `release` environment that holds them, plus the identifier table. Touch it whenever `scripts/release/macos-*.sh`, `apple-signing-setup.sh`, the signing steps in `release.yml`, a signing identifier, or the mac block of `desktop/electron-builder.yml` changes. **Never change a signing identifier**: macOS keys TCC grants and Login Items on it, so a rename resets every user's permissions |
+| `desktop/ARCHITECTURE.md` | **Both desktop shells.** The Electron app is described throughout; the native one (GPUI + CEF, `crates/veld-desktop`) has the *Native shell (GPUI + CEF)* section. **`window.veldDesktop` is one contract implemented twice**: a new or changed channel touches `desktop/src/preload.js` + `main.js`/`windows.js`, *and* `crates/veld-desktop/src/bridge.js` + `bridge/channels.rs` (the table is the list of capabilities; a channel not in it is refused) + the pure rule in `veld-desktop-core` if there is one. Skipping the native half is not a failure anyone sees today — the native shell is not released — which is why it has to be done here. The native crate is outside the root workspace, so `just lint` / `just test` do not build it: run `cd crates/veld-desktop && cargo test` (and `cargo clippy --all-targets -- -D warnings`), or leave it to the `desktop-native` CI job. Its build needs cmake and ninja (CONTRIBUTING.md → *Native shell prerequisites*) |
 | `website/index.html` | **Marketing site.** If the change adds or renames a user-visible capability, decide whether it belongs on the site and, if so, update the relevant part — the features grid, CLI reference, sharing section, or the architecture diagram (`for the nerds`). Keep the brand tokens per `website/AGENTS.md` / `docs/branding.md`. |
 | `website/llms-full.txt` | LLM-facing docs — sync with any `index.html` content change (see `website/AGENTS.md`) |
 
@@ -522,6 +525,7 @@ run, while a plain terminal in the same app works perfectly.
   | `just dev <cmd>` | Bootstrap tier: run the dev CLI against `.veld-dev/veld.db` (gitignored) on its own daemon port |
   | `just dev-db-from-real` | Bootstrap tier: snapshot the **real** DB into that one |
   | `just dev-db-reset` | Wipe the bootstrap dev DBs for a fresh-install path (per-run DBs are untouched) |
+  | `just desktop-native-selftest` | Native desktop shell (`crates/veld-desktop`, separate Cargo workspace; needs cmake + ninja): bundle, boot on a `data:` URL, quit through the real path. The only native-shell launch an agent runs (see below); `just desktop-native` / `dev-desktop-native` are the maintainer's |
 
   **Drive your own change against a running stack before you call it done.**
   `veld orchestrator start --preset dev-headless` (no Electron shell — `dev` if you want it)
@@ -551,6 +555,16 @@ run, while a plain terminal in the same app works perfectly.
   - **The `/ide` is served by your daemon**, so a settings row, a pane, a badge
     or a toast is inspectable in a browser tab at that run's dashboard URL
     (`veld orchestrator urls`) without building or launching Veld Desktop.
+
+  **The native desktop shell (`crates/veld-desktop`) is the maintainer's to
+  launch**, as [docs/ship.md](docs/ship.md) already says of the desktop app:
+  build it and hand it over. `just desktop-native`, `just dev-desktop-native`
+  and running the bundled binary by hand are theirs. **One exception, stated
+  exactly:** its `--selftest`, which is what `just desktop-native-selftest` and
+  CI run. It loads one `data:` URL, never contacts a daemon, quits through the
+  real quit path and exits 0; `--selftest-pane <url>` adds one pane (give it a
+  `data:` URL too). Building a bundle
+  (`crates/veld-desktop/scripts/bundle-{macos,linux}.sh`) launches nothing.
 
   Prefer `dev-headless` when you only need the CLI and the web UI — it starts
   faster and needs no app. Use `dev-db:from-real` when the change touches a
