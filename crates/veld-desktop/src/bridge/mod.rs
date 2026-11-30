@@ -91,6 +91,16 @@ pub struct Call<'a> {
 /// and keep `Err` for a shell fault.
 pub type Handler = Box<dyn Fn(&Call<'_>) -> Result<Value, String> + Send + Sync>;
 
+/// The answer to one `invoke`, given exactly once.
+///
+/// **Not `Send`**, on purpose: a handler that cannot answer yet (a drop waiting
+/// two seconds for the receiving window's ack) parks it until a later UI-thread
+/// event, and nothing about an answer may leave that thread.
+pub type Reply = Box<dyn FnOnce(Result<Value, String>)>;
+
+/// A channel handler that answers when it is ready rather than when it returns.
+pub type AsyncHandler = Box<dyn Fn(&Call<'_>, Reply) + Send + Sync>;
+
 /// One synchronous read.
 pub struct SyncCall {
     pub window_id: u64,
@@ -108,6 +118,7 @@ pub type SyncHandler = Box<dyn Fn(&SyncCall) -> Option<Value> + Send + Sync>;
 #[derive(Default)]
 pub struct Dispatch {
     invoke: HashMap<&'static str, Handler>,
+    deferred: HashMap<&'static str, AsyncHandler>,
     sync: HashMap<&'static str, SyncHandler>,
 }
 
@@ -124,7 +135,20 @@ impl Dispatch {
         channel: &'static str,
         handler: impl Fn(&Call<'_>) -> Result<Value, String> + Send + Sync + 'static,
     ) {
+        self.deferred.remove(channel);
         self.invoke.insert(channel, Box::new(handler));
+    }
+
+    /// Register (or replace) a channel whose answer may come later than the
+    /// handler returns. The handler owns the [`Reply`] and must give it exactly one
+    /// answer; one that never does leaves the page's promise pending for good.
+    pub fn register_async(
+        &mut self,
+        channel: &'static str,
+        handler: impl Fn(&Call<'_>, Reply) + Send + Sync + 'static,
+    ) {
+        self.invoke.remove(channel);
+        self.deferred.insert(channel, Box::new(handler));
     }
 
     /// Register (or replace) a synchronous read.
@@ -136,9 +160,26 @@ impl Dispatch {
         self.sync.insert(name, Box::new(handler));
     }
 
-    /// Run `channel`, or `None` if it is not in the table.
+    /// Run a plain `channel`, or `None` if it is not in the table (or is a
+    /// deferred one, which can only be run through [`Dispatch::invoke_async`]).
     pub fn invoke(&self, channel: &str, call: &Call<'_>) -> Option<Result<Value, String>> {
         self.invoke.get(channel).map(|handler| handler(call))
+    }
+
+    /// Run any `channel`, answering through `reply`. Hands the reply back when the
+    /// channel is not in the table, so the caller can fail it.
+    pub fn invoke_async(&self, channel: &str, call: &Call<'_>, reply: Reply) -> Result<(), Reply> {
+        if let Some(handler) = self.deferred.get(channel) {
+            handler(call, reply);
+            return Ok(());
+        }
+        match self.invoke.get(channel) {
+            Some(handler) => {
+                reply(handler(call));
+                Ok(())
+            }
+            None => Err(reply),
+        }
     }
 
     /// Answer a synchronous read, or `None` for an unknown name or a handler that
@@ -149,7 +190,12 @@ impl Dispatch {
 
     /// Every registered `invoke` channel, sorted. For tests and diagnostics.
     pub fn channels(&self) -> Vec<&'static str> {
-        let mut names: Vec<_> = self.invoke.keys().copied().collect();
+        let mut names: Vec<_> = self
+            .invoke
+            .keys()
+            .chain(self.deferred.keys())
+            .copied()
+            .collect();
         names.sort_unstable();
         names
     }
@@ -294,6 +340,47 @@ mod tests {
             d.invoke("veld:test:echo", &call),
             Some(Ok(json!("replaced")))
         );
+    }
+
+    #[test]
+    fn a_deferred_channel_answers_when_it_is_ready() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut d = Dispatch::new();
+        d.register_async("veld:test:later", |call, reply| {
+            // The handler may keep the reply; this one answers at once.
+            reply(Ok(call.payload.clone()));
+        });
+        d.register("veld:test:now", |_| Ok(json!(1)));
+        let payload = json!("p");
+        let call = Call {
+            window_id: 1,
+            payload: &payload,
+        };
+        let got: Rc<RefCell<Vec<Result<Value, String>>>> = Rc::default();
+        let sink = got.clone();
+        let ran = d.invoke_async(
+            "veld:test:later",
+            &call,
+            Box::new(move |r| sink.borrow_mut().push(r)),
+        );
+        assert!(ran.is_ok());
+        let sink = got.clone();
+        let ran = d.invoke_async(
+            "veld:test:now",
+            &call,
+            Box::new(move |r| sink.borrow_mut().push(r)),
+        );
+        assert!(ran.is_ok());
+        // A name that is not in the table hands the reply back to be failed.
+        assert!(
+            d.invoke_async("veld:test:none", &call, Box::new(|_| ()))
+                .is_err()
+        );
+        assert_eq!(*got.borrow(), vec![Ok(json!("p")), Ok(json!(1))]);
+        // A plain `invoke` does not run a deferred channel, but lists it.
+        assert!(d.invoke("veld:test:later", &call).is_none());
+        assert_eq!(d.channels(), ["veld:test:later", "veld:test:now"]);
     }
 
     #[test]

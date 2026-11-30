@@ -83,6 +83,41 @@ pub fn reachable(base: &str) -> bool {
     }
 }
 
+/// `GET {base}{path}` as JSON, or `None` on any failure (unreachable, non-2xx,
+/// not JSON). Blocking, so callers run it off the UI thread. Every caller treats
+/// "no answer" as "keep what you had", which is why the reason is not kept.
+pub fn get_json(base: &str, path: &str) -> Option<serde_json::Value> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(2))
+        .build();
+    let response = agent.get(&format!("{base}{path}")).call().ok()?;
+    serde_json::from_reader(response.into_reader()).ok()
+}
+
+/// `POST {base}{path}` with a JSON body, answered as `(status, body)`. `None` when
+/// the daemon could not be reached at all. Carries the header the daemon's
+/// state-changing routes require. Blocking.
+pub fn post_json(base: &str, path: &str, body: &serde_json::Value) -> Option<(u16, String)> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let request = agent
+        .post(&format!("{base}{path}"))
+        .set("x-veld-request", "1")
+        .set("content-type", "application/json");
+    match request.send_string(&body.to_string()) {
+        Ok(response) => {
+            let status = response.status();
+            Some((status, response.into_string().unwrap_or_default()))
+        }
+        // A 4xx or 5xx is an answer (the 404 of an unknown session is one).
+        Err(ureq::Error::Status(status, response)) => {
+            Some((status, response.into_string().unwrap_or_default()))
+        }
+        Err(_) => None,
+    }
+}
+
 /// `encodeURIComponent`, for building the waiting page's `data:` URL the way the
 /// Electron shell did. Everything but `A-Z a-z 0-9 - _ . ! ~ * ' ( )` is escaped.
 pub fn encode_uri_component(s: &str) -> String {

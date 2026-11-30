@@ -8,8 +8,11 @@ use cef::wrapper::message_router::{BrowserSideCallback, BrowserSideHandler, Mess
 use cef::*;
 use serde_json::Value;
 
-use super::{Call, Dispatch, SyncCall, authorise, channels, parse_request, sync_name};
-use crate::registry;
+use super::{
+    Call, Dispatch, Reply, Request as BridgeRequest, SyncCall, authorise, channels, parse_request,
+    sync_name,
+};
+use crate::registry::{self, IdeBrowser};
 
 /// The one table every window's browser answers from.
 pub fn dispatch() -> &'static Arc<Dispatch> {
@@ -23,13 +26,13 @@ pub fn router_config() -> MessageRouterConfig {
     MessageRouterConfig::default()
 }
 
-/// Answer a `cefQuery`: authorise, parse, dispatch. `Err` carries the failure
-/// code and the message the page's promise rejects with.
-fn answer(
+/// Authorise and parse a `cefQuery`. `Err` carries the failure code and the
+/// message the page's promise rejects with.
+fn admit(
     browser: Option<Browser>,
     frame: Option<Frame>,
     request: &str,
-) -> Result<String, (i32, String)> {
+) -> Result<(IdeBrowser, BridgeRequest), (i32, String)> {
     let (Some(browser), Some(frame)) = (browser, frame) else {
         return Err((400, "no browser".into()));
     };
@@ -46,16 +49,7 @@ fn answer(
         (403, "forbidden".to_owned())
     })?;
     let req = parse_request(request).ok_or((400, "malformed request".to_owned()))?;
-    let call = Call {
-        window_id: ide.window_id,
-        payload: &req.payload,
-    };
-    match dispatch().invoke(&req.channel, &call) {
-        // Electron's wording, which a page may match on.
-        None => Err((404, format!("No handler registered for '{}'", req.channel))),
-        Some(Ok(value)) => Ok(value.to_string()),
-        Some(Err(message)) => Err((500, message)),
-    }
+    Ok((ide, req))
 }
 
 /// The router's query handler: the `ipcMain.handle` of this shell.
@@ -74,12 +68,32 @@ impl BrowserSideHandler for BridgeHandler {
         // Handled in every case: returning `false` would hand the query on to
         // other handlers (there are none) and then cancel it, which reads in the
         // page as an unexplained failure rather than the refusal it is.
-        let outcome = answer(browser, frame, request);
-        if let Ok(callback) = callback.lock() {
-            match outcome {
-                Ok(json) => callback.success_str(&json),
-                Err((code, message)) => callback.failure(code, &message),
+        let (ide, req) = match admit(browser, frame, request) {
+            Ok(admitted) => admitted,
+            Err((code, message)) => {
+                if let Ok(callback) = callback.lock() {
+                    callback.failure(code, &message);
+                }
+                return true;
             }
+        };
+        // The answer, whenever it comes: a handler may hold this until a later
+        // event (a drop waiting on its ack).
+        let reply: Reply = Box::new(move |outcome| {
+            if let Ok(callback) = callback.lock() {
+                match outcome {
+                    Ok(value) => callback.success_str(&value.to_string()),
+                    Err(message) => callback.failure(500, &message),
+                }
+            }
+        });
+        let call = Call {
+            window_id: ide.window_id,
+            payload: &req.payload,
+        };
+        if let Err(reply) = dispatch().invoke_async(&req.channel, &call, reply) {
+            // Electron's wording, which a page may match on.
+            reply(Err(format!("No handler registered for '{}'", req.channel)));
         }
         true
     }
