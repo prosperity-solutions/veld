@@ -12,6 +12,7 @@ pub mod accelerators;
 pub mod base_background;
 pub mod browser_menu;
 pub mod dock_badge;
+pub mod drag_region;
 pub mod focus_steal;
 pub mod permissions;
 pub mod safe_area;
