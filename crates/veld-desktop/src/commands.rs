@@ -64,6 +64,9 @@ pub enum Command {
     SecondInstance { args: Vec<String> },
     /// Begin the quit sequence (menu, Dock, accelerator or a second `terminate:`).
     Quit,
+    /// Put text on the system clipboard (a pane's context menu: *Copy Link Address*).
+    /// A command because the clipboard is GPUI's, reachable only with a context.
+    WriteClipboard(String),
 }
 
 static SENDER: OnceLock<UnboundedSender<Command>> = OnceLock::new();

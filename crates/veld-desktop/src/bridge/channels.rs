@@ -6,9 +6,11 @@
 //! caller's window and hands the payload on. The caller's window comes from the
 //! registry, never from the payload: a page does not get to name one.
 //!
-//! The `veld:browser:*` channels are not here at all. `veldDesktop.browser` is
-//! not exposed (see `bridge.js`), so nothing calls them, and listing them would
-//! hand a page capabilities the shell does not have.
+//! The `veld:browser:*` channels are the embedded browser panes (`panes`). They go
+//! through the same authorisation as every other channel (the sender must be the
+//! window's registered `/ide` browser, main frame, daemon origin), and the pane a
+//! payload names is looked up *within the sender's window*, so a page cannot reach
+//! another window's panes by naming their ids.
 
 use serde_json::{Value, json};
 use veld_desktop_core::validate::safe_title;
@@ -16,7 +18,7 @@ use veld_desktop_core::window_state::WindowKind;
 
 use super::Dispatch;
 use crate::commands::{self, Command};
-use crate::{app, registry, windows};
+use crate::{app, panes, registry, windows};
 
 /// The table this shell serves.
 pub fn default_dispatch() -> Dispatch {
@@ -169,6 +171,71 @@ pub fn default_dispatch() -> Dispatch {
         Ok(Value::Bool(app::set_badge(c.window_id, c.payload)))
     });
 
+    // --- Browser panes -------------------------------------------------------
+
+    d.register("veld:browser:reset", |c| Ok(panes::reset(c.window_id)));
+    d.register("veld:browser:create", |c| {
+        panes::create(c.window_id, c.payload)
+    });
+    d.register("veld:browser:bounds", |c| {
+        Ok(panes::set_bounds(c.window_id, c.payload))
+    });
+    d.register("veld:browser:visible", |c| {
+        Ok(panes::set_visible(c.window_id, c.payload))
+    });
+    d.register("veld:browser:navigate", |c| {
+        panes::navigate(c.window_id, c.payload)
+    });
+    d.register("veld:browser:command", |c| {
+        Ok(panes::command(c.window_id, c.payload))
+    });
+    d.register("veld:browser:emulate", |c| {
+        Ok(panes::emulate(c.window_id, c.payload))
+    });
+    d.register("veld:browser:media", |c| {
+        Ok(panes::set_media(c.window_id, c.payload))
+    });
+    d.register("veld:browser:background", |c| {
+        Ok(panes::set_background(c.window_id, c.payload))
+    });
+    d.register("veld:browser:zoom", |c| {
+        Ok(panes::set_zoom(c.window_id, c.payload))
+    });
+    d.register("veld:browser:devtools", |c| {
+        Ok(panes::dev_tools(c.window_id, c.payload))
+    });
+    d.register("veld:browser:drag", |c| {
+        Ok(panes::drag(c.window_id, c.payload))
+    });
+    d.register("veld:browser:destroy", |c| {
+        Ok(panes::destroy(c.window_id, c.payload))
+    });
+    // Answered when the session is empty, not when the clear was accepted.
+    d.register_async("veld:browser:clear-session", |c, reply| {
+        panes::clear_session(c.window_id, c.payload, reply);
+    });
+    d.register_async("veld:browser:capture", |c, reply| {
+        panes::capture(c.window_id, c.payload, reply);
+    });
+    d.register("veld:browser:find", |c| {
+        Ok(panes::find(c.window_id, c.payload))
+    });
+    d.register("veld:browser:policy", |c| {
+        Ok(panes::set_policy(c.window_id, c.payload))
+    });
+    d.register("veld:browser:permission-reply", |c| {
+        Ok(panes::permission_reply(c.window_id, c.payload))
+    });
+    d.register("veld:browser:permission-abandon", |c| {
+        Ok(panes::permission_abandon(c.window_id, c.payload))
+    });
+    d.register("veld:browser:permissions", |c| {
+        Ok(panes::permissions(c.window_id, c.payload))
+    });
+    d.register("veld:browser:set-permission", |c| {
+        Ok(panes::set_permission(c.window_id, c.payload))
+    });
+
     d
 }
 
@@ -179,8 +246,8 @@ mod tests {
     use crate::bridge::SyncCall;
     use crate::registry::WindowShared;
 
-    /// Every `ipcRenderer.invoke("…")` in preload.js outside `veld:browser:`, which
-    /// is the list this table has to cover.
+    /// Every `ipcRenderer.invoke("…")` in preload.js, which is the list this table
+    /// has to cover.
     const PRELOAD_INVOKES: &[&str] = &[
         "veld:window:new",
         "veld:window:shows",
@@ -202,6 +269,27 @@ mod tests {
         "veld:app:notify",
         "veld:app:settings-changed",
         "veld:app:set-badge",
+        "veld:browser:reset",
+        "veld:browser:create",
+        "veld:browser:bounds",
+        "veld:browser:visible",
+        "veld:browser:navigate",
+        "veld:browser:command",
+        "veld:browser:emulate",
+        "veld:browser:media",
+        "veld:browser:background",
+        "veld:browser:zoom",
+        "veld:browser:devtools",
+        "veld:browser:drag",
+        "veld:browser:destroy",
+        "veld:browser:clear-session",
+        "veld:browser:capture",
+        "veld:browser:find",
+        "veld:browser:policy",
+        "veld:browser:permission-reply",
+        "veld:browser:permission-abandon",
+        "veld:browser:permissions",
+        "veld:browser:set-permission",
     ];
 
     #[test]
@@ -216,7 +304,6 @@ mod tests {
             PRELOAD_INVOKES.len(),
             "unexpected extra channel: {have:?}"
         );
-        assert!(have.iter().all(|c| !c.starts_with("veld:browser:")));
     }
 
     #[test]

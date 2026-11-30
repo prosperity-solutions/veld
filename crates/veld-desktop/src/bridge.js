@@ -24,9 +24,9 @@
 // request by browser, frame and origin and answers only channels in its table
 // (`bridge.rs`), exactly as `ipcMain.handle` only answered registered ones.
 //
-// `veldDesktop.browser` is deliberately absent: embedded browser panes are a
-// later part of this port, and /ide feature-detects it and falls back to an
-// iframe, as it does in a plain browser tab.
+// `veldDesktop.browser` is the embedded browser panes (`src/panes`): native child
+// browsers above this page. /ide feature-detects it and falls back to an iframe in
+// a plain browser tab.
 (function (boot) {
   "use strict";
 
@@ -203,8 +203,45 @@
     setBadge: (payload) => invoke("veld:app:set-badge", payload),
   };
 
+  const browserApi = {
+    reset: () => invoke("veld:browser:reset"),
+    create: (viewId, options) => invoke("veld:browser:create", { viewId, ...options }),
+    setBounds: (viewId, rect, scale, radius) =>
+      invoke("veld:browser:bounds", { viewId, rect, scale, radius }),
+    setVisible: (viewId, visible) => invoke("veld:browser:visible", { viewId, visible }),
+    navigate: (viewId, url) => invoke("veld:browser:navigate", { viewId, url }),
+    command: (viewId, command) => invoke("veld:browser:command", { viewId, command }),
+    emulate: (viewId, emulation) => invoke("veld:browser:emulate", { viewId, emulation }),
+    setMedia: (viewId, media) => invoke("veld:browser:media", { viewId, media }),
+    setBackground: (background) => invoke("veld:browser:background", { background }),
+    setZoom: (viewId, zoom) => invoke("veld:browser:zoom", { viewId, zoom }),
+    devTools: (viewId, action) => invoke("veld:browser:devtools", { viewId, action }),
+    drag: (dragging) => invoke("veld:browser:drag", { dragging }),
+    onPointer: (fn) => on("veld:browser:pointer", fn),
+    destroy: (viewId) => invoke("veld:browser:destroy", { viewId }),
+    clearSession: (profile) => invoke("veld:browser:clear-session", { profile }),
+    capture: (viewId) => invoke("veld:browser:capture", { viewId }),
+    onState: (fn) => on("veld:browser:state", fn),
+    onOpenRequest: (fn) => on("veld:browser:open-request", fn),
+    onClosed: (fn) => on("veld:browser:closed", fn),
+    onAccelerator: (fn) => on("veld:browser:accelerator", fn),
+    onFocused: (fn) => on("veld:browser:focused", fn),
+    find: (viewId, action, text) => invoke("veld:browser:find", { viewId, action, text }),
+    onFindResult: (fn) => on("veld:browser:find-result", fn),
+    setPolicy: (rules, trustedOrigins) => invoke("veld:browser:policy", { rules, trustedOrigins }),
+    onPermissionRequest: (fn) => on("veld:browser:permission-request", fn),
+    answerPermission: (requestId, verdict) =>
+      invoke("veld:browser:permission-reply", { requestId, verdict }),
+    abandonPermission: (requestId) => invoke("veld:browser:permission-abandon", { requestId }),
+    onPermissions: (fn) => on("veld:browser:permissions", fn),
+    permissions: (viewId) => invoke("veld:browser:permissions", { viewId }),
+    setPermission: (viewId, origin, permission, verdict) =>
+      invoke("veld:browser:set-permission", { viewId, origin, permission, verdict }),
+  };
+
   Object.freeze(windowApi);
   Object.freeze(appApi);
+  Object.freeze(browserApi);
 
   // Non-writable and non-configurable, as contextBridge's export is: the page
   // reads the bridge, it does not get to swap it.
@@ -216,6 +253,7 @@
       layoutSlot: boot.slot ?? null,
       window: windowApi,
       app: appApi,
+      browser: browserApi,
     }),
     enumerable: true,
     writable: false,

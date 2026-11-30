@@ -24,12 +24,14 @@ use cef::*;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    Action, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Context, IntoElement, KeyBinding,
-    Menu, MenuItem, OsAction, Render, Styled, SystemMenuType, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, point, px, rgb, size,
+    Action, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context,
+    IntoElement, KeyBinding, Menu, MenuItem, OsAction, Render, Styled, SystemMenuType,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, px, rgb, size,
 };
 use serde_json::json;
-use veld_desktop_core::accelerators::{AppCommand, KeyDedupe, keystroke, next_zoom_level, tab_command};
+use veld_desktop_core::accelerators::{
+    AppCommand, KeyDedupe, keystroke, next_zoom_level, tab_command,
+};
 use veld_desktop_core::waiting_screen::{
     TICK_MS, WaitingTracker, installed_cli_path, is_executable_file, render_html,
 };
@@ -133,6 +135,10 @@ pub struct Config {
     pub state_file: Option<PathBuf>,
     /// Whether this runs from an app bundle.
     pub packaged: bool,
+    /// The data root: where profiles, stored permissions and the origin log live.
+    pub profile_root: PathBuf,
+    /// `--selftest-pane <url>`: also create one browser pane on this page.
+    pub selftest_pane: Option<String>,
 }
 
 /// One window, as the shell tracks it.
@@ -180,6 +186,11 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.with(|s| s.borrow_mut().as_mut().map(f))
 }
 
+/// A line on stdout, flushed: what the self-test's output is made of.
+pub fn say(line: &str) {
+    print(line);
+}
+
 fn print(line: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -194,6 +205,17 @@ fn print(line: &str) {
 /// The browser of `window_id`, once CEF has created it.
 pub fn browser_for(window_id: u64) -> Option<Browser> {
     with_state(|s| s.windows.get(&window_id).and_then(|w| w.browser.clone())).flatten()
+}
+
+/// The platform parent view of a window, which a browser pane attaches to.
+pub fn parent_of(window_id: u64) -> Option<platform::Parent> {
+    with_state(|s| {
+        s.windows
+            .get(&window_id)
+            .filter(|w| !w.closing)
+            .map(|w| w.parent)
+    })
+    .flatten()
 }
 
 /// The window's frame on screen, top-left origin.
@@ -328,6 +350,17 @@ pub fn main_frame_loaded(window_id: u64, url: &str, status: i32) {
         print(&format!("LOADED {url} status={status}"));
         if let Some((w, h)) = size {
             print(&format!("LAYOUT {}x{}", w as i32, h as i32));
+        }
+        // The pane is created through the bridge's own entry point, once the page it
+        // would sit in has loaded.
+        if let Some(pane_url) = crate::panes::selftest_url() {
+            match crate::panes::create_selftest(window_id, &pane_url) {
+                Ok(state) if !state.is_null() => print("PANE_CREATED"),
+                other => {
+                    print(&format!("SELFTEST FAILED: pane create answered {other:?}"));
+                    SELFTEST_FAILED.store(true, Ordering::SeqCst);
+                }
+            }
         }
     }
 }
@@ -572,6 +605,8 @@ fn begin_close(window_id: u64) {
         return;
     }
     registry::remove_window(window_id);
+    // Its panes sit above its page: they go first, with any prompt they raised.
+    crate::panes::dispose_window(window_id);
     // What the window holds goes to another one, and nothing may be given to it
     // from here on.
     windows::on_close(window_id);
@@ -731,6 +766,7 @@ fn handle_command(cx: &mut App, command: Command) {
             }
         }
         Command::Quit => begin_quit(),
+        Command::WriteClipboard(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
     }
 }
 
@@ -956,6 +992,7 @@ fn begin_quit() {
             host.close_browser(1);
         }
     }
+    crate::panes::close_all();
 }
 
 // ---------------------------------------------------------------------------
@@ -1040,6 +1077,8 @@ fn tick(cx: &mut App) {
             with_state(|s| s.windows.get_mut(&id).map(|win| win.zoom = zoom));
             registry::update_window(id, |win| win.zoom = zoom);
             push(&browser, "veld:window:zoom", &json!({ "zoom": zoom }));
+            // A pane's corner radius is in the page's zoomed pixels.
+            crate::panes::window_resized(id);
         }
 
         // The page's top bar scales with its zoom and the OS draws the lights at a
@@ -1070,12 +1109,13 @@ fn tick(cx: &mut App) {
 
     windows::flush_if_due();
     app::badge_tick();
+    crate::panes::tick();
 
     let (quitting, stopped, browsers_left, selftest, loaded_at, started) = with_state(|s| {
         (
             s.quitting,
             s.stopped,
-            s.windows.values().filter(|w| w.browser.is_some()).count(),
+            s.windows.values().filter(|w| w.browser.is_some()).count() + crate::panes::open_count(),
             s.cfg.selftest.is_some(),
             s.loaded_at,
             s.started,
@@ -1083,9 +1123,25 @@ fn tick(cx: &mut App) {
     })
     .unwrap_or((None, true, 0, false, None, Instant::now()));
 
+    let pane_wanted = crate::panes::selftest_url().is_some();
     if selftest && quitting.is_none() {
         match loaded_at {
-            Some(at) if at.elapsed() >= SELFTEST_LINGER => begin_quit(),
+            // The pane has to have loaded too, when one was asked for.
+            Some(at)
+                if pane_wanted
+                    && !crate::panes::selftest_pane_loaded()
+                    && at.elapsed() >= SELFTEST_LOAD_BUDGET =>
+            {
+                print("SELFTEST FAILED: the pane never finished loading");
+                SELFTEST_FAILED.store(true, Ordering::SeqCst);
+                begin_quit();
+            }
+            Some(at)
+                if at.elapsed() >= SELFTEST_LINGER
+                    && (!pane_wanted || crate::panes::selftest_pane_loaded()) =>
+            {
+                begin_quit()
+            }
             None if started.elapsed() >= SELFTEST_LOAD_BUDGET => {
                 print("SELFTEST FAILED: the page never finished loading");
                 SELFTEST_FAILED.store(true, Ordering::SeqCst);
@@ -1124,6 +1180,7 @@ pub fn start(
     router.add_handler(Arc::new(BridgeHandler), false);
     let selftest = cfg.selftest.is_some();
     windows::init(cfg.slot_base.clone(), cfg.state_file.clone());
+    crate::panes::init(cfg.profile_root.clone(), cfg.selftest_pane.clone());
     app::init(cfg.base_url.clone(), cfg.packaged);
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
@@ -1141,6 +1198,7 @@ pub fn start(
     install_actions(cx);
     install_menus(cx);
     native::install_drag_monitor(press_decision);
+    native::install_pointer_monitor(crate::panes::pointer);
     crate::pump::start(cx, pump_requests);
     // A self-test must not reach a real daemon, and these loops would.
     if !selftest {

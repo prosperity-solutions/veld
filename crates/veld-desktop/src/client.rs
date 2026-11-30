@@ -86,6 +86,10 @@ wrap_client! {
             Some(IdeKeys::new(self.ctx.clone()))
         }
 
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(IdeFocus::new(self.ctx.clone()))
+        }
+
         // `cefQuery` requests and their answers travel as process messages; the
         // router recognises its own and ignores the rest.
         fn on_process_message_received(
@@ -260,7 +264,7 @@ wrap_request_handler! {
 }
 
 wrap_download_handler! {
-    struct IdeDownloads;
+    pub struct IdeDownloads;
 
     impl DownloadHandler {
         fn can_download(
@@ -426,6 +430,20 @@ wrap_keyboard_handler! {
                 }
                 None => 0,
             }
+        }
+    }
+}
+
+wrap_focus_handler! {
+    struct IdeFocus {
+        ctx: IdeContext,
+    }
+
+    impl FocusHandler {
+        // The page has the keyboard back: no browser pane holds it. A windowed child
+        // gives no blur event, so this is how the panes' focus guard learns it.
+        fn on_got_focus(&self, _browser: Option<&mut Browser>) {
+            crate::panes::ide_got_focus(self.ctx.window_id);
         }
     }
 }

@@ -14,6 +14,7 @@ pub mod commands;
 pub mod daemon;
 pub mod guard;
 pub mod native;
+pub mod panes;
 pub mod platform;
 pub mod pump;
 pub mod registry;
@@ -32,19 +33,30 @@ use gpui::Application;
 struct Args {
     /// `--selftest [url]`: the URL to load instead of the daemon, if any given.
     selftest: Option<String>,
+    /// `--selftest-pane <url>`: also create one browser pane on that page, through
+    /// the same code path the bridge uses.
+    selftest_pane: Option<String>,
 }
 
 fn parse_args() -> Args {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The URL is the first non-flag argument; flags (`--use-mock-keychain`, ...)
     // are CEF's and may sit on either side of it.
+    // The pane's URL is the value of its flag, so it is not mistaken for the
+    // self-test's own page (the first other non-flag argument).
+    let pane_at = args.iter().position(|a| a == "--selftest-pane");
+    let selftest_pane = pane_at.and_then(|i| args.get(i + 1)).cloned();
     let selftest = args.iter().any(|a| a == "--selftest").then(|| {
         args.iter()
-            .find(|a| !a.starts_with('-'))
-            .cloned()
+            .enumerate()
+            .find(|(i, a)| !a.starts_with('-') && pane_at.is_none_or(|p| *i != p + 1))
+            .map(|(_, a)| a.clone())
             .unwrap_or_else(|| "about:blank".to_owned())
     });
-    Args { selftest }
+    Args {
+        selftest,
+        selftest_pane,
+    }
 }
 
 /// Whether this binary runs from inside an app bundle, which is what "packaged"
@@ -160,6 +172,8 @@ pub fn run_browser_process() -> i32 {
         state_file: (!selftest).then(|| root.join("windows.json")),
         packaged: packaged(),
         selftest: args.selftest,
+        profile_root: root.clone(),
+        selftest_pane: args.selftest_pane,
     };
 
     let application = Application::new();
