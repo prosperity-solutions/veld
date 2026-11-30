@@ -19,6 +19,7 @@ pub mod pump;
 pub mod registry;
 pub mod render;
 pub mod shell;
+pub mod signals;
 pub mod windows;
 
 use std::path::PathBuf;
@@ -105,6 +106,8 @@ pub fn run_browser_process() -> i32 {
     if code >= 0 {
         return code;
     }
+    // Browser process only: from here on SIGTERM is a quit request, not a kill.
+    signals::install();
 
     // A self-test must not touch, or be blocked by, a real profile.
     let temp_profile = (selftest || !packaged())

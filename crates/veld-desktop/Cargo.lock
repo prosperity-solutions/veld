@@ -6999,6 +6999,7 @@ dependencies = [
  "cef",
  "futures",
  "gpui",
+ "libc",
  "notify-rust",
  "objc2",
  "objc2-app-kit",

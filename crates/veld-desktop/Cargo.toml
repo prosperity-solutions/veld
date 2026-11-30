@@ -54,6 +54,7 @@ url = "2"
 # request that never leaves the host.
 ureq = { version = "2", default-features = false }
 rfd = "0.17.2"
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The menu-bar icon (a template image, so it is tinted for the menu bar) and the

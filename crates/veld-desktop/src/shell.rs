@@ -1045,6 +1045,12 @@ fn tick(cx: &mut App) {
         }
     }
 
+    // SIGTERM (`veld self update`'s second attempt) arrives as a flag, never as
+    // work in the handler; this is where it becomes the normal quit.
+    if crate::signals::take_term() {
+        begin_quit();
+    }
+
     windows::flush_if_due();
     app::badge_tick();
 
