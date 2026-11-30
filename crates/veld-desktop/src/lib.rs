@@ -115,8 +115,17 @@ pub fn run_browser_process() -> i32 {
     let settings = Settings {
         // The shell, not CEF's own loop, drives the pump.
         external_message_pump: 1,
-        // The renderer sandbox is on where the helper bundle supports it (macOS).
-        no_sandbox: i32::from(!cfg!(target_os = "macos")),
+        // Chromium's sandbox is on everywhere. On Linux it is the user-namespace
+        // sandbox; `VELD_DESKTOP_NO_SANDBOX=1` is the development-only escape hatch.
+        #[cfg(target_os = "linux")]
+        no_sandbox: i32::from(platform::no_sandbox()),
+        #[cfg(not(target_os = "linux"))]
+        no_sandbox: 0,
+        // CEF re-executes this binary for its GPU/renderer/utility processes.
+        #[cfg(target_os = "linux")]
+        browser_subprocess_path: platform::browser_subprocess_path()
+            .map(|p| p.to_string_lossy().as_ref().into())
+            .unwrap_or_default(),
         root_cache_path: root.to_string_lossy().as_ref().into(),
         cache_path: root.to_string_lossy().as_ref().into(),
         log_file: root.join("cef.log").to_string_lossy().as_ref().into(),
