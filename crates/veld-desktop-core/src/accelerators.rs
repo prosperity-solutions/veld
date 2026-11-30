@@ -201,15 +201,24 @@ mod tests {
     fn one_key_event_runs_a_command_once_whichever_route_sees_it_first() {
         let mut d = KeyDedupe::default();
         assert!(d.first(AppCommand::NewTab, Some(10)));
-        assert!(!d.first(AppCommand::NewTab, Some(10)), "same event, second route");
+        assert!(
+            !d.first(AppCommand::NewTab, Some(10)),
+            "same event, second route"
+        );
     }
 
     #[test]
     fn a_repeat_or_another_chord_is_a_new_event() {
         let mut d = KeyDedupe::default();
         assert!(d.first(AppCommand::ZoomIn, Some(1)));
-        assert!(d.first(AppCommand::ZoomIn, Some(2)), "auto-repeat has a new timestamp");
-        assert!(d.first(AppCommand::ZoomOut, Some(2)), "another command, same stamp");
+        assert!(
+            d.first(AppCommand::ZoomIn, Some(2)),
+            "auto-repeat has a new timestamp"
+        );
+        assert!(
+            d.first(AppCommand::ZoomOut, Some(2)),
+            "another command, same stamp"
+        );
     }
 
     #[test]
@@ -219,7 +228,10 @@ mod tests {
         assert!(d.first(AppCommand::Quit, None));
         assert!(d.first(AppCommand::Quit, Some(5)));
         assert!(d.first(AppCommand::Quit, None));
-        assert!(!d.first(AppCommand::Quit, Some(5)), "the click did not forget the key");
+        assert!(
+            !d.first(AppCommand::Quit, Some(5)),
+            "the click did not forget the key"
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@
 pub mod accelerators;
 pub mod base_background;
 pub mod browser_menu;
+pub mod browser_pane;
 pub mod dock_badge;
 pub mod drag_region;
 pub mod focus_steal;
