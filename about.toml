@@ -21,6 +21,12 @@ accepted = [
     "OpenSSL",
     "Unlicense",
     "CDLA-Permissive-2.0",
+    # Reached only through the native shell's tree (crates/veld-desktop, which has
+    # its own Cargo.lock): ar_archive_writer is Apache-2.0 with the LLVM linking
+    # exception, libbz2-rs-sys is the permissive bzip2 license. The root tree has
+    # neither, so the committed THIRD-PARTY-LICENSES.md is unaffected.
+    "Apache-2.0 WITH LLVM-exception",
+    "bzip2-1.0.6",
 ]
 
 # Resolve licenses for every platform we release binaries for, so a

@@ -52,8 +52,8 @@ concurrency:
 #   if: github.event_name == 'pull_request' && github.event.pull_request.draft == false   # PR-only jobs
 #
 # A draft PR is where an agent's intermediate commits land, and a pull_request run
-# of this workflow occupies four macOS legs — `integration`, the mac leg of
-# `desktop-package`, and both darwin legs of `release-build` — plus a
+# of this workflow occupies five macOS legs — `integration`, the mac legs of
+# `desktop-package` and `desktop-native`, and both darwin legs of `release-build` — plus a
 # four-target release build matrix. Standard macOS runners are free on public
 # repositories, so what a draft run costs is *runner time and the account's macOS
 # concurrency allowance*: four simultaneous mac jobs is a large share of it, and a
@@ -1153,6 +1153,19 @@ jobs:
             exit 1
           fi
           echo "Third-party license attribution is up to date."
+      # The native shell (crates/veld-desktop) has its own Cargo.lock, which the
+      # check above never sees. It is not released yet, so THIRD-PARTY-LICENSES.md
+      # does not list its dependencies and the drift diff stays on the root tree;
+      # the swap PR that ships the native app regenerates the file to cover both
+      # lockfiles. What can be enforced now is the half that matters before a
+      # release: every license in that tree must be on the about.toml allowlist, so
+      # a copyleft crate arriving with GPUI or CEF fails here, not on release day.
+      # `generate` fails on an unaccepted license; the rendered output is discarded.
+      - name: Native shell licenses are all accepted
+        run: |
+          cd crates/veld-desktop
+          cargo about generate --config ../../about.toml ../../about.hbs > /dev/null
+          echo "Every license in the native shell's dependency tree is accepted."
 
   # ── Dependency audit — known-vulnerability gate ────────────────────
   # Scans the Rust and npm trees for known vulnerabilities. cargo audit is the
@@ -1181,6 +1194,13 @@ jobs:
       # build, which is the point of a gate.
       - name: cargo audit (gate)
         run: cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
+      # crates/veld-desktop is excluded from the root workspace, so the root
+      # Cargo.lock above does not describe it: the native shell has a lockfile of
+      # its own (GPUI, CEF, x11rb, ...) and it needs the same gate. A bare
+      # `cargo audit` reads only the lockfile, so nothing is built or downloaded.
+      # No --ignore: nothing in this tree is on the iroh/quick-xml path above.
+      - name: cargo audit (gate, native shell)
+        run: cargo audit --file crates/veld-desktop/Cargo.lock
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
@@ -1422,6 +1442,189 @@ jobs:
       - name: The update feed was written
         if: matrix.name == 'linux'
         run: test -f dist/latest-linux.yml
+
+  # The native shell (GPUI + CEF, crates/veld-desktop) is its own Cargo workspace,
+  # excluded from the root one, so none of the Rust jobs above build it. This job
+  # is its whole gate: fmt, clippy, tests, the real bundle, and a `--selftest` that
+  # boots the bundled app on a `data:` URL and quits through the real shutdown path.
+  #
+  # Cost shape, same reasoning as `desktop-package`: macOS is arm64 only (the
+  # runner bills 10x, and a second arch would test the same code), Linux carries
+  # the breadth. It is not `needs: desktop` — the two shells are independent — so
+  # it carries its own draft guard.
+  #
+  # Both legs download ~145 MB of Chromium at build time (cef-dll-sys) and build
+  # GPUI from source, so the first run is slow and the caches below matter:
+  #   * Linux sets CEF_PATH, cef-dll-sys's switch for a pre-extracted distribution
+  #     (<CEF_PATH>/<cef version>/cef_linux_<arch>/), and that directory is cached
+  #     on its own so a Cargo.lock bump does not re-download Chromium.
+  #   * macOS cannot: bundle-macos.sh expects the framework where cef-dll-sys
+  #     unpacks it inside target/, so there the download is cached with `target`
+  #     (rust-cache) instead.
+  desktop-native:
+    name: Desktop Native (${{ matrix.name }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-24.04
+          - name: macos
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: crates/veld-desktop
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c
+        with:
+          workspaces: crates/veld-desktop
+      # cef-dll-sys builds libcef_dll_wrapper with cmake + ninja. The macOS image
+      # ships both; the check keeps a future image change from being a mystery.
+      - name: Install cmake and ninja (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          for tool in cmake ninja; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+          cmake --version
+          ninja --version
+      # What gpui 0.2.2 (X11 + Wayland backends, fontconfig, ALSA, Vulkan through
+      # blade) needs to build and what Chromium needs to start:
+      #   build   cmake ninja-build build-essential pkg-config, libwayland-dev,
+      #           libxkbcommon(-x11)-dev, libx11-xcb-dev, libxcb1-dev,
+      #           libfontconfig-dev, libfreetype-dev, libasound2-dev, libvulkan-dev
+      #   run     libnss3 libnspr4 libgbm1 libasound2t64 libatk1.0-0t64
+      #           libatk-bridge2.0-0t64 libcups2t64 libdrm2 libgtk-3-dev (libcef
+      #           links GTK 3) libpango-1.0-0 libcairo2 libxcomposite1 libxdamage1
+      #           libxfixes3 libxrandr2
+      #   test    xvfb + xauth (a display), mesa-vulkan-drivers (lavapipe, a
+      #           software Vulkan device: GPUI refuses to open a window without one)
+      - name: Install system packages (Linux)
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libasound2-dev libvulkan-dev libgtk-3-dev \
+            libnss3 libnspr4 libgbm1 libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 \
+            libcups2t64 libdrm2 libpango-1.0-0 libcairo2 \
+            libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+            xvfb xauth mesa-vulkan-drivers libvulkan1 patchelf
+      # Keyed on the CEF release the cef crate pins (158.0.0+158.0.6 in Cargo.lock):
+      # the distribution lives under a per-version directory, so a bump is a cache
+      # miss and a download, never a wrong hit. Bump the number with the crate.
+      - name: Cache the CEF distribution (Linux)
+        if: matrix.name == 'linux'
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ~/.cache/veld-cef
+          key: cef-dist-linux-x64-158.0.6
+      - name: Point cef-dll-sys at the cache (Linux)
+        if: matrix.name == 'linux'
+        run: echo "CEF_PATH=$HOME/.cache/veld-cef" >> "$GITHUB_ENV"
+      - name: cargo fmt --check
+        run: cargo fmt --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test
+      - name: Bundle (Linux)
+        if: matrix.name == 'linux'
+        run: bash scripts/bundle-linux.sh
+      - name: Bundle (macOS)
+        if: matrix.name == 'macos'
+        run: bash scripts/bundle-macos.sh
+      # Ad-hoc signing is what decides whether the bundle opens on Apple Silicon at
+      # all, and the bundler signs in a loop of its own, so assert the result.
+      - name: Verify the ad-hoc signature
+        if: matrix.name == 'macos'
+        run: codesign --verify --deep --strict "target/bundle/Veld Native.app"
+      # `parse only`: nothing is loaded into the runner's kernel. This catches a
+      # syntax error in the profile the installer will ship; it does not prove the
+      # kernel accepts it (see the next step).
+      - name: The AppArmor profile parses (Linux)
+        if: matrix.name == 'linux'
+        run: |
+          test -f target/bundle/veld-desktop-native.apparmor
+          sudo apparmor_parser -QT target/bundle/veld-desktop-native.apparmor
+      # Chromium's sandbox stays ON in the app. Its Linux sandbox needs
+      # unprivileged user namespaces, which ubuntu-24.04 denies to unconfined
+      # programs (kernel.apparmor_restrict_unprivileged_userns=1) unless an AppArmor
+      # profile allows them. A real install places the profile that bundle-linux.sh
+      # emits; the runner is throwaway, so this lifts the restriction for its
+      # lifetime instead of loading a profile pointing at a build directory. The
+      # app is NOT given --no-sandbox: if this line were missing, the selftest
+      # would fail on "No usable sandbox", which is the point of keeping it on.
+      - name: Allow user namespaces for the sandbox (Linux)
+        if: matrix.name == 'linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # Missing shared libraries are the likeliest first failure on a new Linux
+      # leg, and the selftest's own failure would not name them.
+      - name: Shared libraries resolve (Linux)
+        if: matrix.name == 'linux'
+        run: |
+          cd target/bundle/veld-native
+          for bin in veld-native veld-native-helper libcef.so; do
+            echo "== $bin"
+            if ldd "$bin" | grep 'not found'; then
+              echo "::error::$bin has unresolved shared libraries"
+              exit 1
+            fi
+          done
+      # The selftest never touches a daemon: it loads the URL, prints LOADED, quits
+      # through the real shutdown path and prints `QUIT clean`. A hang is the
+      # failure mode, so it runs under a watchdog. Linux has no GPU, hence
+      # --disable-gpu (Chromium falls back to software), and runs under Xvfb; GPUI
+      # itself draws through lavapipe.
+      - name: Selftest
+        run: |
+          URL='data:text/html,<h1>veld</h1>'
+          if [ "$RUNNER_OS" = Linux ]; then
+            cmd=(xvfb-run -a -s "-screen 0 1280x800x24" target/bundle/veld-native/veld-native --selftest --disable-gpu "$URL")
+          else
+            cmd=("target/bundle/Veld Native.app/Contents/MacOS/Veld Native" --selftest --use-mock-keychain "$URL")
+          fi
+          set +e
+          "${cmd[@]}" > selftest.out 2> selftest.err &
+          pid=$!
+          # Silenced so a lingering `sleep` cannot hold the step's output pipe open.
+          ( sleep 180; touch selftest.hung; kill -9 "$pid" ) >/dev/null 2>&1 &
+          watchdog=$!
+          wait "$pid"
+          status=$?
+          pkill -P "$watchdog" 2>/dev/null
+          kill "$watchdog" 2>/dev/null
+          set -e
+          [ -f selftest.hung ] && echo "::error::selftest hung for 180 s and was killed"
+          echo "--- stdout"; cat selftest.out
+          echo "--- stderr"; cat selftest.err
+          echo "--- exit status $status"
+          fail=0
+          for marker in 'LOADED' 'QUIT clean'; do
+            grep -q "$marker" selftest.out || { echo "::error::selftest stdout has no '$marker'"; fail=1; }
+          done
+          [ "$status" -eq 0 ] || { echo "::error::selftest exited $status"; fail=1; }
+          exit "$fail"
+      # The cef.log of the selftest profile is the first thing worth reading when
+      # the selftest fails; the profile is deleted on a clean exit, so this only
+      # has something to show after a failure.
+      - name: Chromium logs (on failure)
+        if: failure()
+        run: |
+          for f in "${TMPDIR:-/tmp}"/veld-native-*/cef.log; do
+            [ -f "$f" ] && { echo "== $f"; tail -n 80 "$f"; }
+          done
+          true
 
   integration:
     permissions:
