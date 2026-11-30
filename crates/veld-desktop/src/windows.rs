@@ -175,9 +175,11 @@ pub fn open(
     let origin_frame = spec.origin_id.and_then(shell::frame_of);
     let displays = native::displays();
     let bounds = match (stored, kind) {
-        // What was persisted, as it was: a restore is a window coming back, not a
-        // new one being placed.
-        (Some(b), _) => Some(b),
+        // What was persisted, moved back onto a display that exists now. Electron
+        // keeps it as-is and leans on AppKit's `constrainFrameRect` to rescue an
+        // off-screen titled window (windows spec F4); GPUI gives no such promise,
+        // and a monitor unplugged since the last run would strand the window.
+        (Some(b), _) => veld_desktop_core::window_state::bounds_on_screen(Some(b), &displays),
         // Under the pointer, which is where the tab was let go.
         (None, WindowKind::Detached) => Some(detach_bounds(
             origin_frame,

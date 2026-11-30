@@ -263,9 +263,8 @@ fn clamp_to_area(x: f64, y: f64, width: f64, height: f64, area: Option<Bounds>) 
 /// first-launch case, and the caller falls back to the default size. With no
 /// displays reported the rect is returned as it was.
 ///
-/// Applied to `lastMainBounds` only: a restored window keeps its stored bounds
-/// as [`safe_bounds`] left them and is left to the OS to rescue if it is
-/// off-screen.
+/// Applied to `lastMainBounds` and, in the native shell, to restored windows (Electron
+/// leaves those to AppKit's own rescue of off-screen titled windows).
 pub fn bounds_on_screen(bounds: Option<Bounds>, displays: &[Display]) -> Option<Bounds> {
     let b = bounds?;
     let Some(display) = display_matching(&b, displays) else {
