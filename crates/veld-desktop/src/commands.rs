@@ -16,9 +16,8 @@ use std::sync::OnceLock;
 
 use futures::channel::mpsc::UnboundedSender;
 
-/// Work for the GPUI side. A second builder adds variants as it ports the rest of
-/// the window channels; an exhaustive `match` in `shell.rs` makes that a compile
-/// error rather than a silently dropped command.
+/// Work for the GPUI side. An exhaustive `match` in `shell.rs` makes a new
+/// variant a compile error rather than a silently dropped command.
 #[derive(Debug)]
 pub enum Command {
     /// `veld:window:set-title`. Only ever queued for a detached window.
@@ -27,14 +26,36 @@ pub enum Command {
     CloseWindow { window_id: u64 },
     /// `veld:window:focus-self`.
     FocusWindow { window_id: u64 },
-    /// `veld:window:new`: another full window, optionally pointed at a worktree.
+    /// Another full window, optionally pointed at a worktree (⌘N, the tray, the
+    /// rail's "Open in a new window" after the cap check).
     NewWindow {
         repo_root: Option<String>,
         worktree_id: Option<u64>,
     },
-    /// `veld:app:settings-changed`. A nudge with no value: the daemon owns the
-    /// document. Nothing consumes it yet; the settings poll arrives with the
-    /// tray and dock-badge work.
+    /// A record `windows::open` reserved is ready to get a real window.
+    OpenWindow { id: u64 },
+    /// Bring a window forward: restored from the Dock if need be, then key.
+    RaiseWindow { id: u64 },
+    /// `veld:window:drag-begin`: start the 16 ms cursor poll that carries the drag
+    /// across windows. Needs a GPUI context for the real stacking order.
+    StartDragPoll,
+    /// A drop was pushed at a window; if nobody has answered in `DROP_ACK_MS`,
+    /// fall back to the queue.
+    ArmDropTimeout { drop_id: u64 },
+    /// A notification was clicked.
+    NotifyClick(crate::native::NotifyTarget),
+    /// An accelerator or menu item. `window` is the window whose browser had the
+    /// key; `None` means the menu, which acts on the focused window.
+    App {
+        command: veld_desktop_core::accelerators::AppCommand,
+        window: Option<u64>,
+    },
+    /// Bring a main window forward, opening one if none is left (the tray).
+    FocusPrimary,
+    /// Make sure a main window exists and is in front (a session link).
+    EnsureMainWindow,
+    /// `veld:app:settings-changed`: re-read the settings document now rather than
+    /// at the next tick.
     SettingsChanged,
     /// A second launch of the app reached the running one
     /// (`BrowserProcessHandler::on_already_running_app_relaunch`), with its argv.

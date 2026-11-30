@@ -6,17 +6,20 @@
 //! is every CEF subprocess (renderer, GPU, ...); the renderer one is where the
 //! page bridge is injected, which is why both build the same CEF `App`.
 
+pub mod app;
 pub mod bridge;
 pub mod cef_host;
 pub mod client;
 pub mod commands;
 pub mod daemon;
 pub mod guard;
+pub mod native;
 pub mod platform;
 pub mod pump;
 pub mod registry;
 pub mod render;
 pub mod shell;
+pub mod windows;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -141,11 +144,23 @@ pub fn run_browser_process() -> i32 {
         } else {
             format!("dev-{}", std::process::id())
         },
+        // The self-test writes nothing: not even into its throwaway profile.
+        state_file: (!selftest).then(|| root.join("windows.json")),
+        packaged: packaged(),
         selftest: args.selftest,
     };
 
     let application = Application::new();
     application.on_reopen(shell::reopen);
+    // `veld://session/<id>`: the OS hands it over here, on a cold start before any
+    // window exists (the app holds it until the first windows are open) and on a
+    // warm one. Registering the scheme with the OS is the bundle's job, and a
+    // development run never does it.
+    application.on_open_urls(|urls| {
+        for url in &urls {
+            app::receive_link(url);
+        }
+    });
     application.run(move |cx| {
         shell::start(cx, cfg, pump_requests, command_rx);
     });

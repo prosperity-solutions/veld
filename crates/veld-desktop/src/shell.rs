@@ -1,5 +1,6 @@
 //! The GPUI half of the app: windows, their browsers' layout, the waiting-screen
-//! flow, quitting, and the tick that keeps shell state current.
+//! flow, the application menu, quitting, and the tick that keeps shell state
+//! current.
 //!
 //! **One state, one thread.** Everything here lives in a thread-local on the
 //! main thread, which is where GPUI, CEF's UI thread and every CEF handler that
@@ -7,9 +8,13 @@
 //! into GPUI or CEF**: both can call back into this file (a render calls
 //! `sync_window`, a CEF pump calls `browser_created`), and a held borrow would
 //! turn that into a panic.
+//!
+//! *Which* windows exist, and what they hold, is `windows`; this file is the
+//! platform window and browser behind each of them.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,25 +25,70 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     Action, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Context, IntoElement, KeyBinding,
-    Menu, MenuItem, OsAction, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    actions, div, point, px, rgb, size,
+    Menu, MenuItem, OsAction, Render, Styled, SystemMenuType, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, div, point, px, rgb, size,
 };
 use serde_json::json;
+use veld_desktop_core::accelerators::{AppCommand, keystroke, next_zoom_level, tab_command};
 use veld_desktop_core::waiting_screen::{
     TICK_MS, WaitingTracker, installed_cli_path, is_executable_file, render_html,
 };
+use veld_desktop_core::window_set::DRAG_POLL_MS;
 use veld_desktop_core::window_state::{
-    WindowKind, can_open_another, next_suffix, slot_for, traffic_light_y,
+    Bounds as Rect, DragWindow, MAX_WINDOWS, Navigation, WindowKind, slot_for, traffic_light_y,
 };
+
+pub use veld_desktop_core::drag_region::Region as DragRegion;
+use veld_desktop_core::drag_region::is_draggable;
 
 use crate::bridge::cef::{BridgeHandler, push};
 use crate::client::{IdeContext, new_ide_client};
 use crate::commands::Command;
 use crate::daemon::{AppUrlSpec, app_url, html_data_url, reachable};
-use crate::registry::{self, WindowShared};
-use crate::{cef_host, platform};
+use crate::native::{self, PressAction};
+use crate::registry;
+use crate::{app, cef_host, platform, windows};
 
-actions!(veld, [Quit, Undo, Redo, Cut, Copy, Paste, SelectAll]);
+/// The menu's actions. Their own module so that `Copy` and `Quit` and the like
+/// are not names in this file's scope.
+mod act {
+    use gpui::actions;
+
+    actions!(
+        veld,
+        [
+            About,
+            Settings,
+            NewWindow,
+            NewTab,
+            CloseTab,
+            CloseWindow,
+            Quit,
+            Hide,
+            HideOthers,
+            UnhideAll,
+            Reload,
+            ForceReload,
+            ToggleDevTools,
+            ResetZoom,
+            ZoomIn,
+            ZoomOut,
+            ToggleFullscreen,
+            Minimize,
+            ZoomWindow,
+            BringAllToFront,
+            // A menu row that only states something. Nothing handles it, which is
+            // how a GPUI menu item comes out disabled.
+            Nothing,
+            Undo,
+            Redo,
+            Cut,
+            Copy,
+            Paste,
+            SelectAll,
+        ]
+    );
+}
 
 /// Height of the UI's top bar and the diameter of a macOS traffic light, which
 /// together place the buttons the OS draws. Keep in sync with `.topbar.electron`
@@ -78,23 +128,17 @@ pub struct Config {
     /// `--selftest [url]`: load this instead of the daemon, then quit by the real
     /// path.
     pub selftest: Option<String>,
-}
-
-/// A `-webkit-app-region` rectangle, in the page's DIP, relative to the
-/// browser's top-left.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DragRegion {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-    pub draggable: bool,
+    /// Where the window set is remembered between launches. `None` writes nothing
+    /// (the self-test).
+    pub state_file: Option<PathBuf>,
+    /// Whether this runs from an app bundle.
+    pub packaged: bool,
 }
 
 /// One window, as the shell tracks it.
 struct Win {
     handle: AnyWindowHandle,
-    suffix: Option<String>,
+    kind: WindowKind,
     parent: platform::Parent,
     browser: Option<Browser>,
     /// The size last applied to the browser's view, to skip no-op layouts.
@@ -106,6 +150,10 @@ struct Win {
     regions: Vec<DragRegion>,
     fullscreen: bool,
     zoom: f64,
+    /// The zoom the traffic lights were last placed for.
+    traffic_zoom: Option<f64>,
+    /// The frame last seen, so a move or resize arms a persist.
+    last_frame: Option<Rect>,
     /// The user (or the page) closed it; the entry stays until CEF has closed
     /// the browser.
     closing: bool,
@@ -115,7 +163,6 @@ struct State {
     cfg: Config,
     router: Arc<BrowserSideRouter>,
     windows: BTreeMap<u64, Win>,
-    next_id: u64,
     started: Instant,
     /// `Some` once quitting has begun.
     quitting: Option<Instant>,
@@ -141,6 +188,51 @@ fn print(line: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// What the rest of the app asks of a window
+// ---------------------------------------------------------------------------
+
+/// The browser of `window_id`, once CEF has created it.
+pub fn browser_for(window_id: u64) -> Option<Browser> {
+    with_state(|s| s.windows.get(&window_id).and_then(|w| w.browser.clone())).flatten()
+}
+
+/// The window's frame on screen, top-left origin.
+pub fn frame_of(window_id: u64) -> Option<Rect> {
+    let parent = with_state(|s| s.windows.get(&window_id).map(|w| w.parent)).flatten()?;
+    native::window_frame(parent)
+}
+
+/// Whether the window has the app on screen and is not loading it: the shell's own
+/// knowledge, which covers the whole gap before the page exists whatever the UI's
+/// version. `isLoading` alone does not: it is false before the first load and again
+/// while the waiting page sits there through a daemon restart.
+pub fn page_ready(window_id: u64) -> bool {
+    let Some((browser, origin)) = with_state(|s| {
+        (
+            s.windows.get(&window_id).and_then(|w| w.browser.clone()),
+            s.cfg.origin.clone(),
+        )
+    }) else {
+        return false;
+    };
+    let Some(browser) = browser else { return false };
+    if browser.is_loading() == 1 {
+        return false;
+    }
+    browser.main_frame().is_some_and(|frame| {
+        let url = CefString::from(&frame.url()).to_string();
+        crate::bridge::origin_of(&url).as_deref() == Some(origin.as_str())
+    })
+}
+
+/// Give the page the keyboard, rather than whichever child view had it.
+pub fn focus_page(window_id: u64) {
+    if let Some(host) = browser_for(window_id).and_then(|b| b.host()) {
+        host.set_focus(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Hooks called by the CEF handlers
 // ---------------------------------------------------------------------------
 
@@ -163,6 +255,7 @@ pub fn browser_closed(window_id: u64, _browser_id: i32) {
         s.windows.remove(&window_id);
         s.windows.is_empty()
     });
+    windows::on_closed(window_id);
     // Without a Dock to keep the app alive, no windows means the end. macOS keeps
     // running with none (a click on the Dock icon opens one, see `reopen`).
     if last_gone == Some(true) && !cfg!(target_os = "macos") {
@@ -199,8 +292,26 @@ pub fn set_drag_regions(window_id: u64, regions: Vec<DragRegion>) {
     });
 }
 
+/// A main frame started loading something.
+pub fn main_frame_started(window_id: u64) {
+    windows::navigated(
+        window_id,
+        Navigation {
+            is_main_frame: true,
+            is_same_document: false,
+        },
+    );
+    app::navigated(window_id);
+}
+
+/// The renderer of `window_id` crashed or was killed.
+pub fn render_gone(window_id: u64) {
+    app::render_gone(window_id);
+}
+
 /// The main frame of `window_id` finished loading `url`.
 pub fn main_frame_loaded(window_id: u64, url: &str, status: i32) {
+    windows::page_loaded(window_id);
     let selftest = with_state(|s| {
         // The blank page every browser starts on is not "loaded" for the test's
         // purposes, and neither is the waiting page.
@@ -218,6 +329,24 @@ pub fn main_frame_loaded(window_id: u64, url: &str, status: i32) {
         if let Some((w, h)) = size {
             print(&format!("LAYOUT {}x{}", w as i32, h as i32));
         }
+    }
+}
+
+/// A left mouse-down on a window's page, as the drag monitor reports it: `(x, y)`
+/// in the page's DIP, top-left origin.
+fn press_decision(window_id: u64, x: f64, y: f64, double: bool) -> PressAction {
+    let hit = with_state(|s| {
+        s.windows
+            .get(&window_id)
+            .map(|w| (is_draggable(&w.regions, x, y), w.fullscreen))
+    })
+    .flatten();
+    match hit {
+        // A full-screen window has no title bar to move by, and the OS's own
+        // gesture for it is not a drag.
+        Some((true, false)) if double => native::double_click_press(),
+        Some((true, false)) => PressAction::Drag,
+        _ => PressAction::Pass,
     }
 }
 
@@ -271,46 +400,13 @@ impl Render for Root {
 // Opening and closing windows
 // ---------------------------------------------------------------------------
 
-/// What to open.
-#[derive(Debug, Clone)]
-pub struct WindowSpec {
-    pub kind: WindowKind,
-    /// `None` is the bare base slot; `Some("w2")` a later window's.
-    pub suffix: Option<String>,
-    /// Whether the shell reopens this window on a slot it owned before. Only then
-    /// may the page restore that slot's durable layout.
-    pub restored: bool,
-    pub seed: Option<String>,
-    pub repo_root: Option<String>,
-    pub worktree_id: Option<u64>,
-    pub settings: bool,
-}
-
-impl WindowSpec {
-    pub fn main(suffix: Option<String>) -> Self {
-        Self {
-            kind: WindowKind::Main,
-            suffix,
-            restored: false,
-            seed: None,
-            repo_root: None,
-            worktree_id: None,
-            settings: false,
-        }
-    }
-}
-
-/// Open a window and its browser. `None` when the window cap is reached.
-pub fn open_window(cx: &mut App, spec: WindowSpec) -> Option<u64> {
-    let (cfg, router, id, count) = with_state(|s| {
-        s.next_id += 1;
-        (s.cfg.clone(), s.router.clone(), s.next_id, s.windows.len())
-    })?;
-    if !can_open_another(count) {
-        return None;
-    }
-    let detached = spec.kind == WindowKind::Detached;
-    let slot = slot_for(&cfg.slot_base, spec.suffix.as_deref());
+/// Open the window and browser for a record `windows::open` reserved. `None` when
+/// the reservation is gone or GPUI refuses.
+fn open_window(cx: &mut App, id: u64) -> Option<()> {
+    let launch = windows::take_launch(id)?;
+    let (cfg, router) = with_state(|s| (s.cfg.clone(), s.router.clone()))?;
+    let detached = launch.kind == WindowKind::Detached;
+    let slot = slot_for(&cfg.slot_base, launch.suffix.as_deref());
 
     // A detached window keeps a normal frame: the main window's UI draws veld
     // controls into the title-bar row and so has to own it, while a bare dock has
@@ -333,13 +429,16 @@ pub fn open_window(cx: &mut App, spec: WindowSpec) -> Option<u64> {
     } else {
         size(px(900.), px(540.))
     };
+    let bounds = match launch.bounds {
+        Some(b) => Bounds {
+            origin: point(px(b.x as f32), px(b.y as f32)),
+            size: size(px(b.width as f32), px(b.height as f32)),
+        },
+        None => Bounds::centered(None, size(px(1280.), px(800.)), cx),
+    };
     let options = WindowOptions {
         titlebar: Some(titlebar),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(1280.), px(800.)),
-            cx,
-        ))),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(min),
         ..Default::default()
     };
@@ -354,21 +453,12 @@ pub fn open_window(cx: &mut App, spec: WindowSpec) -> Option<u64> {
     let parent = parent?;
     let any: AnyWindowHandle = handle.into();
 
-    registry::add_window(
-        id,
-        WindowShared {
-            kind: spec.kind,
-            seed: spec.seed.clone(),
-            fullscreen: false,
-            zoom: 1.0,
-        },
-    );
     with_state(|s| {
         s.windows.insert(
             id,
             Win {
                 handle: any,
-                suffix: spec.suffix.clone(),
+                kind: launch.kind,
                 parent,
                 browser: None,
                 size: (0.0, 0.0),
@@ -376,10 +466,13 @@ pub fn open_window(cx: &mut App, spec: WindowSpec) -> Option<u64> {
                 regions: Vec::new(),
                 fullscreen: false,
                 zoom: 1.0,
+                traffic_zoom: None,
+                last_frame: None,
                 closing: false,
             },
         );
     });
+    native::register_window(parent, id);
 
     // The window's own close affordance (the red light, ⌘W falling through):
     // close the browser first, then let the window go.
@@ -394,13 +487,12 @@ pub fn open_window(cx: &mut App, spec: WindowSpec) -> Option<u64> {
     let (w, h) = platform::content_size(parent);
     let info = platform::child_window_info(parent, w.max(1.0) as i32, h.max(1.0) as i32);
     let mut client = new_ide_client(ctx);
-    let extra = extra_info(&cfg.origin, &slot, spec.kind, spec.restored);
+    let mut extra = extra_info(&cfg.origin, &slot, launch.kind, launch.restored);
     let settings = BrowserSettings {
         // What shows before the page paints: the app's base, not white.
         background_color: 0xFF00_0000 | BACKGROUND,
         ..Default::default()
     };
-    let mut extra = extra;
     let created = browser_host_create_browser(
         Some(&info),
         Some(&mut client),
@@ -419,9 +511,9 @@ pub fn open_window(cx: &mut App, spec: WindowSpec) -> Option<u64> {
             &cfg.base_url,
             &AppUrlSpec {
                 detached,
-                repo_root: spec.repo_root,
-                worktree_id: spec.worktree_id,
-                settings: spec.settings,
+                repo_root: launch.repo_root,
+                worktree_id: launch.worktree_id,
+                settings: launch.settings,
             },
         ),
     };
@@ -431,7 +523,7 @@ pub fn open_window(cx: &mut App, spec: WindowSpec) -> Option<u64> {
     let selftest = cfg.selftest.is_some();
     cx.spawn(async move |cx| load_flow(cx, id, cfg.base_url, url, selftest).await)
         .detach();
-    Some(id)
+    Some(())
 }
 
 /// `extra_info` for the renderer: what it needs to decide about the bridge and to
@@ -462,18 +554,38 @@ fn extra_info(
 }
 
 /// Begin closing a window: its bridge goes first (a closing window answers no
-/// more page calls), then its browser.
+/// more page calls), then its browser. Idempotent: the red light, a bridge call
+/// and the quit can all arrive for one window.
 fn begin_close(window_id: u64) {
-    registry::remove_window(window_id);
-    let browser = with_state(|s| {
-        s.windows.get_mut(&window_id).and_then(|w| {
+    let state = with_state(|s| {
+        s.windows.get_mut(&window_id).map(|w| {
+            let already = w.closing;
             w.closing = true;
-            w.browser.clone()
+            (already, w.browser.clone())
         })
     })
     .flatten();
-    if let Some(host) = browser.and_then(|b| b.host()) {
-        host.close_browser(1);
+    let Some((already, browser)) = state else {
+        return;
+    };
+    if already {
+        return;
+    }
+    registry::remove_window(window_id);
+    // What the window holds goes to another one, and nothing may be given to it
+    // from here on.
+    windows::on_close(window_id);
+    match browser.and_then(|b| b.host()) {
+        Some(host) => host.close_browser(1),
+        // Closed before its browser existed: there is nothing to wait for.
+        None => browser_closed(window_id, -1),
+    }
+}
+
+fn close_window(cx: &mut App, window_id: u64) {
+    if let Some(handle) = window_handle(window_id) {
+        begin_close(window_id);
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
 }
 
@@ -555,7 +667,7 @@ async fn load_flow(cx: &mut AsyncApp, window_id: u64, base: String, url: String,
 }
 
 // ---------------------------------------------------------------------------
-// Commands from the bridge
+// Commands from the bridge and the menus
 // ---------------------------------------------------------------------------
 
 fn handle_command(cx: &mut App, command: Command) {
@@ -565,42 +677,54 @@ fn handle_command(cx: &mut App, command: Command) {
                 let _ = handle.update(cx, |_, window, _| window.set_window_title(&title));
             }
         }
-        Command::CloseWindow { window_id } => {
-            if let Some(handle) = window_handle(window_id) {
-                begin_close(window_id);
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
-        }
-        Command::FocusWindow { window_id } => {
-            if let Some(handle) = window_handle(window_id) {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
-            }
+        Command::CloseWindow { window_id } => close_window(cx, window_id),
+        Command::FocusWindow { window_id } | Command::RaiseWindow { id: window_id } => {
+            raise(cx, window_id);
         }
         Command::NewWindow {
             repo_root,
             worktree_id,
         } => {
-            let taken: HashSet<Option<String>> =
-                with_state(|s| s.windows.values().map(|w| w.suffix.clone()).collect())
-                    .unwrap_or_default();
-            let Some(suffix) = next_suffix(&taken) else {
-                return;
-            };
-            let mut spec = WindowSpec::main(Some(suffix));
-            spec.repo_root = repo_root;
-            spec.worktree_id = worktree_id;
-            open_window(cx, spec);
+            if windows::open_main(repo_root, worktree_id).is_none() {
+                say_window_cap();
+            }
         }
-        // Acted on by the settings poll (tray, dock badge, update schedule), which
-        // is not part of this foundation; the document is the daemon's either way.
+        Command::OpenWindow { id } => {
+            if open_window(cx, id).is_none() {
+                // A reservation that never became a window must not stay in the
+                // set: it would be persisted and hold a suffix.
+                windows::discard(id);
+            }
+        }
+        Command::StartDragPoll => start_drag_poll(cx),
+        Command::ArmDropTimeout { drop_id } => {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(windows::drop_ack_timeout())
+                    .await;
+                let _ = cx.update(|_| windows::drop_expired(drop_id));
+            })
+            .detach();
+        }
+        Command::NotifyClick(target) => app::notify_click(target),
+        Command::App { command, window } => dispatch(cx, command, window),
+        Command::FocusPrimary => {
+            cx.activate(true);
+            windows::focus_primary();
+        }
+        Command::EnsureMainWindow => {
+            cx.activate(true);
+            windows::ensure_main_window();
+        }
+        // The loop in `app` re-reads on its next pass (within a quarter second).
         Command::SettingsChanged => {}
         Command::SecondInstance { args } => {
-            // A second launch focuses the running app. Forwarding a `veld://`
-            // session link out of `args` arrives with the link handling; what is
-            // done for it today is to bring the app forward.
-            let _ = args;
+            // A second launch focuses the running app, and may carry a link.
             cx.activate(true);
-            focus_any_or_open(cx);
+            windows::focus_primary();
+            for arg in &args {
+                app::receive_link(arg);
+            }
         }
         Command::Quit => begin_quit(),
     }
@@ -616,20 +740,171 @@ fn window_handle(window_id: u64) -> Option<AnyWindowHandle> {
     .flatten()
 }
 
-/// Raise a window, or open the main one if there is none (a Dock click, a second
-/// launch).
-fn focus_any_or_open(cx: &mut App) {
-    let any = with_state(|s| s.windows.values().find(|w| !w.closing).map(|w| w.handle)).flatten();
-    match any {
-        Some(handle) => {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-        }
-        None => {
-            let taken: HashSet<Option<String>> = HashSet::new();
-            let _ = taken;
-            open_window(cx, WindowSpec::main(None));
-        }
+/// Bring a window forward the way a click on it would.
+fn raise(cx: &mut App, window_id: u64) {
+    let target = with_state(|s| {
+        s.windows
+            .get(&window_id)
+            .filter(|w| !w.closing)
+            .map(|w| (w.handle, w.parent))
+    })
+    .flatten();
+    if let Some((handle, parent)) = target {
+        native::raise_window(parent);
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
     }
+}
+
+/// The window with the keyboard, as the shell's id for it.
+fn focused_id(cx: &App) -> Option<u64> {
+    let active = cx.active_window()?;
+    with_state(|s| {
+        s.windows
+            .iter()
+            .find(|(_, w)| w.handle == active && !w.closing)
+            .map(|(id, _)| *id)
+    })
+    .flatten()
+}
+
+/// `⌘N`, the tray and the rail's cap check: open a window, or say why not. A key
+/// that silently does nothing at the cap is the worst version of a limit.
+fn say_window_cap() {
+    app::tell_later(
+        format!("Veld Desktop is limited to {MAX_WINDOWS} windows."),
+        "Close one and try again.".to_owned(),
+    );
+}
+
+/// Run an accelerator or a menu item. The one place both routes end up, so the
+/// chord and the menu row cannot disagree about what they do.
+pub fn dispatch(cx: &mut App, command: AppCommand, window: Option<u64>) {
+    let target = window.or_else(|| focused_id(cx));
+    let browser = || target.and_then(browser_for);
+    match command {
+        AppCommand::About => app::about(),
+        AppCommand::Settings => windows::open_settings(target),
+        AppCommand::NewWindow => {
+            if windows::open_main(None, None).is_none() {
+                say_window_cap();
+            }
+        }
+        AppCommand::NewTab | AppCommand::CloseTab => {
+            if let Some(name) = tab_command(command) {
+                windows::tab_command(target, name);
+            }
+        }
+        AppCommand::CloseWindow => {
+            if let Some(id) = target {
+                close_window(cx, id);
+            }
+        }
+        AppCommand::Quit => begin_quit(),
+        AppCommand::Hide => cx.hide(),
+        AppCommand::HideOthers => cx.hide_other_apps(),
+        AppCommand::UnhideAll => cx.unhide_other_apps(),
+        AppCommand::Reload => {
+            if let Some(b) = browser() {
+                b.reload();
+            }
+        }
+        AppCommand::ForceReload => {
+            if let Some(b) = browser() {
+                b.reload_ignore_cache();
+            }
+        }
+        AppCommand::ToggleDevTools => {
+            if let Some(host) = browser().and_then(|b| b.host()) {
+                if host.has_dev_tools() == 1 {
+                    host.close_dev_tools();
+                } else {
+                    let info = WindowInfo {
+                        runtime_style: RuntimeStyle::ALLOY,
+                        ..Default::default()
+                    };
+                    host.show_dev_tools(
+                        Some(&info),
+                        None::<&mut Client>,
+                        Some(&BrowserSettings::default()),
+                        None,
+                    );
+                }
+            }
+        }
+        AppCommand::ResetZoom | AppCommand::ZoomIn | AppCommand::ZoomOut => {
+            if let Some(host) = browser().and_then(|b| b.host()) {
+                host.set_zoom_level(next_zoom_level(host.zoom_level(), command));
+            }
+        }
+        AppCommand::ToggleFullscreen | AppCommand::Minimize | AppCommand::ZoomWindow => {
+            let handle = target.and_then(window_handle);
+            if let Some(handle) = handle {
+                let _ = handle.update(cx, |_, window, _| match command {
+                    AppCommand::ToggleFullscreen => window.toggle_fullscreen(),
+                    AppCommand::Minimize => window.minimize_window(),
+                    _ => window.zoom_window(),
+                });
+            }
+        }
+        AppCommand::BringAllToFront => cx.activate(true),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The cross-window drag
+// ---------------------------------------------------------------------------
+
+/// Every window as the drag poll sees it, front to back by the real stacking
+/// order (`window_stack`), so two overlapping windows under the pointer resolve to
+/// the one on top. Electron had no stacking order and picked the first created.
+fn drag_windows(cx: &mut App) -> Vec<DragWindow> {
+    let mut entries: Vec<(u64, AnyWindowHandle, platform::Parent)> = with_state(|s| {
+        s.windows
+            .iter()
+            .filter(|(_, w)| !w.closing)
+            .map(|(id, w)| (*id, w.handle, w.parent))
+            .collect()
+    })
+    .unwrap_or_default();
+    let order = cx.window_stack().unwrap_or_default();
+    // Stable: windows the stack does not list keep creation order, after the rest.
+    entries
+        .sort_by_key(|(_, handle, _)| order.iter().position(|o| o == handle).unwrap_or(usize::MAX));
+    entries
+        .into_iter()
+        .filter_map(|(id, _, parent)| {
+            Some(DragWindow {
+                id,
+                minimized: false,
+                visible: !native::window_hidden(parent),
+                bounds: native::window_frame(parent)?,
+                content_bounds: native::content_frame(parent)?,
+            })
+        })
+        .collect()
+}
+
+/// The 16 ms cursor poll, for as long as this drag lasts.
+fn start_drag_poll(cx: &mut App) {
+    let generation = windows::drag_generation();
+    cx.spawn(async move |cx| {
+        while windows::dragging() && windows::drag_generation() == generation {
+            cx.background_executor()
+                .timer(Duration::from_millis(DRAG_POLL_MS))
+                .await;
+            if windows::drag_generation() != generation {
+                break;
+            }
+            let ok = cx.update(|cx| {
+                let stack = drag_windows(cx);
+                windows::drag_tick(&stack);
+            });
+            if ok.is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +917,10 @@ fn focus_any_or_open(cx: &mut App) {
 /// storage (the /ide layouts live in `localStorage`) happens when CEF shuts down,
 /// and an exit without `cef::shutdown()` loses it.
 fn begin_quit() {
+    // Before anything closes: the closes that follow must not shrink the window
+    // set that is already on disk.
+    windows::set_quitting(true);
+    native::tray_destroy();
     let browsers = with_state(|s| {
         if s.quitting.is_some() {
             return None;
@@ -672,29 +951,66 @@ fn zoom_factor(browser: &Browser) -> f64 {
     browser.host().map_or(1.0, |h| 1.2f64.powf(h.zoom_level()))
 }
 
+/// What the tick reads per window.
+struct Seen {
+    id: u64,
+    handle: AnyWindowHandle,
+    parent: platform::Parent,
+    browser: Option<Browser>,
+    kind: WindowKind,
+    fullscreen: bool,
+    zoom: f64,
+    traffic_zoom: Option<f64>,
+    last_frame: Option<Rect>,
+}
+
 /// One pass of the housekeeping that has no event to hang off: layout (a missed
-/// resize), full-screen and zoom changes (pushed to the page), and the quit and
+/// resize), full-screen and zoom changes (pushed to the page), the traffic lights
+/// (which follow the zoom), a window that moved (persisted), and the quit and
 /// self-test state machines.
 fn tick(cx: &mut App) {
-    let windows: Vec<(u64, AnyWindowHandle, Option<Browser>, bool, f64)> = with_state(|s| {
+    let seen: Vec<Seen> = with_state(|s| {
         s.windows
             .iter()
             .filter(|(_, w)| !w.closing)
-            .map(|(id, w)| (*id, w.handle, w.browser.clone(), w.fullscreen, w.zoom))
+            .map(|(id, w)| Seen {
+                id: *id,
+                handle: w.handle,
+                parent: w.parent,
+                browser: w.browser.clone(),
+                kind: w.kind,
+                fullscreen: w.fullscreen,
+                zoom: w.zoom,
+                traffic_zoom: w.traffic_zoom,
+                last_frame: w.last_frame,
+            })
             .collect()
     })
     .unwrap_or_default();
 
-    for (id, handle, browser, was_fullscreen, was_zoom) in windows {
+    for w in seen {
+        let id = w.id;
         sync_window(id, false);
-        let Some(browser) = browser else { continue };
 
-        let fullscreen = handle
+        let frame = native::window_frame(w.parent);
+        if frame != w.last_frame {
+            with_state(|s| s.windows.get_mut(&id).map(|win| win.last_frame = frame));
+            windows::touch();
+        }
+
+        let Some(browser) = w.browser else { continue };
+
+        let fullscreen = w
+            .handle
             .update(cx, |_, window, _| window.is_fullscreen())
             .unwrap_or(false);
-        if fullscreen != was_fullscreen {
-            with_state(|s| s.windows.get_mut(&id).map(|w| w.fullscreen = fullscreen));
-            registry::update_window(id, |w| w.fullscreen = fullscreen);
+        if fullscreen != w.fullscreen {
+            with_state(|s| {
+                s.windows
+                    .get_mut(&id)
+                    .map(|win| win.fullscreen = fullscreen)
+            });
+            registry::update_window(id, |win| win.fullscreen = fullscreen);
             push(
                 &browser,
                 "veld:window:fullscreen",
@@ -703,12 +1019,34 @@ fn tick(cx: &mut App) {
         }
 
         let zoom = zoom_factor(&browser);
-        if (zoom - was_zoom).abs() > f64::EPSILON {
-            with_state(|s| s.windows.get_mut(&id).map(|w| w.zoom = zoom));
-            registry::update_window(id, |w| w.zoom = zoom);
+        if (zoom - w.zoom).abs() > f64::EPSILON {
+            with_state(|s| s.windows.get_mut(&id).map(|win| win.zoom = zoom));
+            registry::update_window(id, |win| win.zoom = zoom);
             push(&browser, "veld:window:zoom", &json!({ "zoom": zoom }));
         }
+
+        // The page's top bar scales with its zoom and the OS draws the lights at a
+        // fixed size, so they follow the factor. Re-applied while zoomed because
+        // GPUI puts them back to its creation-time position on every resize.
+        if w.kind == WindowKind::Main
+            && !fullscreen
+            && (w.traffic_zoom != Some(zoom) || (zoom - 1.0).abs() > f64::EPSILON)
+        {
+            native::set_traffic_lights(
+                w.parent,
+                f64::from(TRAFFIC_LIGHT_X),
+                f64::from(traffic_light_y(TOPBAR_HEIGHT, TRAFFIC_LIGHT_SIZE, zoom)),
+            );
+            with_state(|s| {
+                s.windows
+                    .get_mut(&id)
+                    .map(|win| win.traffic_zoom = Some(zoom))
+            });
+        }
     }
+
+    windows::flush_if_due();
+    app::badge_tick();
 
     let (quitting, stopped, browsers_left, selftest, loaded_at, started) = with_state(|s| {
         (
@@ -761,12 +1099,14 @@ pub fn start(
 ) {
     let router = BrowserSideRouter::new(crate::bridge::cef::router_config());
     router.add_handler(Arc::new(BridgeHandler), false);
+    let selftest = cfg.selftest.is_some();
+    windows::init(cfg.slot_base.clone(), cfg.state_file.clone());
+    app::init(cfg.base_url.clone(), cfg.packaged);
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             cfg,
             router,
             windows: BTreeMap::new(),
-            next_id: 0,
             started: Instant::now(),
             quitting: None,
             stopped: false,
@@ -775,8 +1115,14 @@ pub fn start(
     });
 
     cx.activate(true);
+    install_actions(cx);
     install_menus(cx);
+    native::install_drag_monitor(press_decision);
     crate::pump::start(cx, pump_requests);
+    // A self-test must not reach a real daemon, and these loops would.
+    if !selftest {
+        app::spawn_loops(cx);
+    }
 
     // Commands queued by handlers, drained here where there is a context.
     cx.spawn(async move |cx| {
@@ -807,34 +1153,165 @@ pub fn start(
                 .timer(Duration::from_millis(10))
                 .await;
         }
-        let _ = cx.update(|cx| {
-            open_window(cx, WindowSpec::main(None));
+        let _ = cx.update(|_| {
+            windows::restore(selftest);
+            // Links that arrived on a cold start waited for this.
+            app::links_ready();
         });
     })
     .detach();
 }
 
-/// The macOS menu bar: the application menu with Quit, and the Edit menu whose
-/// standard items reach the focused browser through the responder chain (without
-/// them ⌘C and ⌘V do nothing in a CEF view).
-fn install_menus(cx: &mut App) {
-    cx.on_action(|_: &Quit, _cx| begin_quit());
-    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+/// Route one menu action to [`dispatch`].
+macro_rules! route {
+    ($cx:expr, $($action:ident => $command:ident),+ $(,)?) => {
+        $( $cx.on_action(|_: &act::$action, cx| dispatch(cx, AppCommand::$command, None)); )+
+    };
+}
+
+/// A key binding for the accelerator `command` is advertised with.
+fn bind<A: Action>(command: AppCommand, action: A) -> Option<KeyBinding> {
+    keystroke(command).map(|k| KeyBinding::new(k, action, None))
+}
+
+/// The application menu, mirroring `buildAppMenu` in `desktop/src/main.js`.
+///
+/// Both ways in (this and the browsers' `on_pre_key_event`) end in [`dispatch`].
+/// The Edit items reach the focused browser through the responder chain: without
+/// them ⌘C and ⌘V do nothing in a CEF view.
+///
+/// "Check for Updates…" is absent on purpose: the updater is out of scope until
+/// the native app is released. Rebuilt when the version skew changes, since that
+/// row lives here.
+pub fn install_menus(cx: &mut App) {
+    cx.clear_key_bindings();
+    cx.bind_keys(
+        [
+            bind(AppCommand::Settings, act::Settings),
+            bind(AppCommand::NewWindow, act::NewWindow),
+            bind(AppCommand::NewTab, act::NewTab),
+            bind(AppCommand::CloseTab, act::CloseTab),
+            bind(AppCommand::CloseWindow, act::CloseWindow),
+            bind(AppCommand::Quit, act::Quit),
+            bind(AppCommand::Hide, act::Hide),
+            bind(AppCommand::HideOthers, act::HideOthers),
+            bind(AppCommand::Reload, act::Reload),
+            bind(AppCommand::ForceReload, act::ForceReload),
+            bind(AppCommand::ToggleDevTools, act::ToggleDevTools),
+            bind(AppCommand::ResetZoom, act::ResetZoom),
+            bind(AppCommand::ZoomIn, act::ZoomIn),
+            bind(AppCommand::ZoomOut, act::ZoomOut),
+            bind(AppCommand::ToggleFullscreen, act::ToggleFullscreen),
+            bind(AppCommand::Minimize, act::Minimize),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    set_menus(cx);
+}
+
+/// Register what each menu action does. Once: a second registration would run
+/// every action twice.
+fn install_actions(cx: &mut App) {
+    route!(
+        cx,
+        About => About,
+        Settings => Settings,
+        NewWindow => NewWindow,
+        NewTab => NewTab,
+        CloseTab => CloseTab,
+        CloseWindow => CloseWindow,
+        Quit => Quit,
+        Hide => Hide,
+        HideOthers => HideOthers,
+        UnhideAll => UnhideAll,
+        Reload => Reload,
+        ForceReload => ForceReload,
+        ToggleDevTools => ToggleDevTools,
+        ResetZoom => ResetZoom,
+        ZoomIn => ZoomIn,
+        ZoomOut => ZoomOut,
+        ToggleFullscreen => ToggleFullscreen,
+        Minimize => Minimize,
+        ZoomWindow => ZoomWindow,
+        BringAllToFront => BringAllToFront,
+    );
+}
+
+fn set_menus(cx: &mut App) {
+    let mut about_items = vec![MenuItem::action(
+        format!("Veld Desktop {}", app::version()),
+        act::Nothing,
+    )];
+    if let Some(row) = app::skew_row() {
+        about_items.push(MenuItem::action(row.label, act::Nothing));
+    }
+    let mut veld = vec![
+        MenuItem::action("About Veld", act::About),
+        MenuItem::separator(),
+        MenuItem::action("Settings\u{2026}", act::Settings),
+        MenuItem::separator(),
+    ];
+    veld.extend(about_items);
+    veld.extend([
+        MenuItem::separator(),
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("Hide Veld", act::Hide),
+        MenuItem::action("Hide Others", act::HideOthers),
+        MenuItem::action("Show All", act::UnhideAll),
+        MenuItem::separator(),
+        MenuItem::action("Quit Veld", act::Quit),
+    ]);
+
     cx.set_menus(vec![
         Menu {
             name: "Veld".into(),
-            items: vec![MenuItem::action("Quit Veld", Quit)],
+            items: veld,
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New Window", act::NewWindow),
+                MenuItem::action("New Tab", act::NewTab),
+                MenuItem::separator(),
+                MenuItem::action("Close Tab", act::CloseTab),
+                MenuItem::action("Close Window", act::CloseWindow),
+            ],
         },
         Menu {
             name: "Edit".into(),
             items: vec![
-                MenuItem::os_action("Undo", Undo, OsAction::Undo),
-                MenuItem::os_action("Redo", Redo, OsAction::Redo),
+                MenuItem::os_action("Undo", act::Undo, OsAction::Undo),
+                MenuItem::os_action("Redo", act::Redo, OsAction::Redo),
                 MenuItem::separator(),
-                MenuItem::os_action("Cut", Cut, OsAction::Cut),
-                MenuItem::os_action("Copy", Copy, OsAction::Copy),
-                MenuItem::os_action("Paste", Paste, OsAction::Paste),
-                MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                MenuItem::os_action("Cut", act::Cut, OsAction::Cut),
+                MenuItem::os_action("Copy", act::Copy, OsAction::Copy),
+                MenuItem::os_action("Paste", act::Paste, OsAction::Paste),
+                MenuItem::os_action("Select All", act::SelectAll, OsAction::SelectAll),
+            ],
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Reload", act::Reload),
+                MenuItem::action("Force Reload", act::ForceReload),
+                MenuItem::action("Toggle Developer Tools", act::ToggleDevTools),
+                MenuItem::separator(),
+                MenuItem::action("Actual Size", act::ResetZoom),
+                MenuItem::action("Zoom In", act::ZoomIn),
+                MenuItem::action("Zoom Out", act::ZoomOut),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Full Screen", act::ToggleFullscreen),
+            ],
+        },
+        Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::action("Minimize", act::Minimize),
+                MenuItem::action("Zoom", act::ZoomWindow),
+                MenuItem::separator(),
+                MenuItem::action("Bring All to Front", act::BringAllToFront),
             ],
         },
     ]);
@@ -842,8 +1319,10 @@ fn install_menus(cx: &mut App) {
 
 /// A Dock click with no window open: open the main one.
 pub fn reopen(cx: &mut App) {
+    // A window opened (or reopened) means we are not on our way out after all.
+    windows::set_quitting(false);
     cx.activate(true);
-    focus_any_or_open(cx);
+    windows::focus_primary();
 }
 
 /// Whether the shell has finished: used by `main` after `Application::run`.

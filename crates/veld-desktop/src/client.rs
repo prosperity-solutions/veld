@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 use cef::wrapper::message_router::{BrowserSideRouter, MessageRouterBrowserSideHandlerCallbacks};
 use cef::*;
 
+use veld_desktop_core::accelerators::command_for;
+
 use crate::bridge::cef::sync_read_handler;
+use crate::commands::{self, Command};
 use crate::guard::{Verdict, download_target, judge_navigation, open_externally};
 use crate::platform;
 use crate::registry::{self, IdeBrowser};
@@ -77,6 +80,10 @@ wrap_client! {
 
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(IdeLoads::new(self.ctx.clone()))
+        }
+
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(IdeKeys::new(self.ctx.clone()))
         }
 
         // `cefQuery` requests and their answers travel as process messages; the
@@ -239,6 +246,9 @@ wrap_request_handler! {
             self.ctx
                 .router
                 .on_render_process_terminated(Some(browser.clone()));
+            // A crashed renderer keeps its window, and its Dock-badge report with it
+            // unless told.
+            shell::render_gone(self.ctx.window_id);
             if self.ctx.crash_allows_reload() {
                 eprintln!("[veld] renderer terminated ({status:?}); reloading");
                 browser.reload();
@@ -345,6 +355,21 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        // A page is leaving: a drop listener and a tab strip do not survive that,
+        // and the renderer gets no chance to say so. Only a main-frame load counts,
+        // and CEF does not report a same-document navigation (`pushState`, which
+        // `/ide` does on every worktree selection) here at all.
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            if frame.is_some_and(|f| f.is_main() == 1) {
+                shell::main_frame_started(self.ctx.window_id);
+            }
+        }
+
         fn on_load_end(
             &self,
             _browser: Option<&mut Browser>,
@@ -355,6 +380,50 @@ wrap_load_handler! {
             if frame.is_main() == 1 {
                 let url = CefString::from(&frame.url()).to_string();
                 shell::main_frame_loaded(self.ctx.window_id, &url, http_status_code);
+            }
+        }
+    }
+}
+
+wrap_keyboard_handler! {
+    struct IdeKeys {
+        ctx: IdeContext,
+    }
+
+    impl KeyboardHandler {
+        // The app's accelerators, taken before the page sees the key: "the menu
+        // wins". A focused browser swallows every keystroke, so a page-level
+        // handler would leave the tab chords dead in a browser pane, and doing
+        // nothing there is worse than not having them. The application menu and
+        // this end in the same handler (`shell::dispatch`).
+        //
+        // Edit chords are not taken: the menu's Edit items reach the focused
+        // browser through the responder chain.
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        fn on_pre_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: *mut u8,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let Some(event) = event else { return 0 };
+            if event.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            match command_for(
+                event.windows_key_code,
+                event.modifiers,
+                cfg!(target_os = "macos"),
+            ) {
+                Some(command) => {
+                    commands::send(Command::App {
+                        command,
+                        window: Some(self.ctx.window_id),
+                    });
+                    1
+                }
+                None => 0,
             }
         }
     }

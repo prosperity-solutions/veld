@@ -53,10 +53,19 @@ url = "2"
 # machine and speaks http, and a TLS stack here would be build weight for a
 # request that never leaves the host.
 ureq = { version = "2", default-features = false }
+rfd = "0.17.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# The menu-bar icon (a template image, so it is tinted for the menu bar) and the
+# PNG decode it needs.
+tray-icon = "0.24.2"
+png = "0.18.1"
+block2 = "0.6.2"
 objc2 = "0.6"
+objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3"
+objc2-user-notifications = "0.3.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+notify-rust = "4.17.0"
 x11rb = "0.13"

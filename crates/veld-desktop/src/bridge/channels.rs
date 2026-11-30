@@ -1,30 +1,22 @@
 //! The channel table: every `window.veldDesktop` channel the Electron preload
 //! has, and what this shell answers on each.
 //!
-//! **Implemented** channels do real work. **Stubbed** channels are listed with
-//! their exact name and the answer an older shell's absence would have led the
-//! page to, so a page that calls one gets a degraded feature rather than a
-//! `TypeError` or an unhandled rejection. That is deliberate and documented per
-//! channel below; the rest of the window and app channels replace their stub
-//! with `Dispatch::register` and nothing else changes.
+//! Every channel is implemented: the window ones in `windows`, the app ones in
+//! `app`. This file is only the table, and each handler is a line that names the
+//! caller's window and hands the payload on. The caller's window comes from the
+//! registry, never from the payload: a page does not get to name one.
 //!
 //! The `veld:browser:*` channels are not here at all. `veldDesktop.browser` is
 //! not exposed (see `bridge.js`), so nothing calls them, and listing them would
 //! hand a page capabilities the shell does not have.
 
 use serde_json::{Value, json};
-use veld_desktop_core::validate::{safe_repo_root, safe_title, safe_worktree_id};
-use veld_desktop_core::window_state::{WindowKind, can_open_another};
+use veld_desktop_core::validate::safe_title;
+use veld_desktop_core::window_state::WindowKind;
 
 use super::Dispatch;
 use crate::commands::{self, Command};
-use crate::registry;
-
-/// Register a channel that resolves to a fixed answer. The answer is the whole
-/// documentation of the stub, so it sits at the call site next to its reason.
-fn stub(d: &mut Dispatch, channel: &'static str, answer: Value) {
-    d.register(channel, move |_| Ok(answer.clone()));
-}
+use crate::{app, registry, windows};
 
 /// The table this shell serves.
 pub fn default_dispatch() -> Dispatch {
@@ -36,8 +28,8 @@ pub fn default_dispatch() -> Dispatch {
     // channels, which an `invoke` cannot reach either.
 
     // The seed is read on every load of this window and never retired by a read;
-    // the page's first *snapshot* is what retires it (`veld:window:snapshot`,
-    // stubbed below, owned by the window-transfer work).
+    // the page's first non-empty *snapshot* is what retires it
+    // (`veld:window:snapshot`).
     d.register_sync("seed", |c| {
         registry::with_window(c.window_id, |w| match &w.seed {
             Some(s) => Value::String(s.clone()),
@@ -57,21 +49,26 @@ pub fn default_dispatch() -> Dispatch {
         Some(json!(registry::dragged_paths(c.browser_id)))
     });
 
-    // --- Window: implemented ------------------------------------------------
+    // --- Window --------------------------------------------------------------
 
     // Open another full window. `⌘N` sends nothing (the new window falls back to
     // the app-wide last selection); the rail's "Open in a new window" sends the
     // worktree that was right-clicked. A window past the cap is refused with a
     // reason the page can show.
-    d.register("veld:window:new", |call| {
-        if !can_open_another(registry::window_count()) {
-            return Ok(json!({"opened": false, "reason": "cap"}));
-        }
-        commands::send(Command::NewWindow {
-            repo_root: call.payload.get("repoRoot").and_then(safe_repo_root),
-            worktree_id: call.payload.get("worktreeId").and_then(safe_worktree_id),
-        });
-        Ok(json!({"opened": true, "reason": null}))
+    d.register("veld:window:new", |c| {
+        Ok(windows::new_window(c.window_id, c.payload))
+    });
+
+    // Reporting which worktree the window shows feeds drop routing.
+    d.register("veld:window:shows", |c| {
+        Ok(windows::shows(c.window_id, c.payload))
+    });
+    // Legacy bundles only (worktree ownership is the daemon's for a current one).
+    d.register("veld:window:legacy-claim", |c| {
+        Ok(windows::legacy_claim(c.window_id, c.payload))
+    });
+    d.register("veld:window:legacy-elsewhere", |c| {
+        Ok(windows::legacy_elsewhere(c.window_id))
     });
 
     // Bring this window to the front. Deliberately not gated on which window
@@ -85,6 +82,41 @@ pub fn default_dispatch() -> Dispatch {
             });
         }
         Ok(Value::Bool(exists))
+    });
+
+    // Tab drags: every window freezes its views and the cursor is carried to
+    // whichever one it is over, until it ends.
+    d.register("veld:window:drag-begin", |c| {
+        Ok(windows::drag_begin(c.window_id))
+    });
+    d.register("veld:window:drag-end", |c| {
+        Ok(windows::drag_end(c.window_id))
+    });
+    d.register("veld:window:drops-ready", |c| {
+        Ok(windows::drops_ready(c.window_id, c.payload))
+    });
+    d.register("veld:window:drop-applied", |c| {
+        Ok(windows::drop_applied(c.window_id, c.payload))
+    });
+    // A tab released outside its window. Answered when the receiving window has
+    // said what it placed, so it cannot be a plain handler.
+    d.register_async("veld:window:drop-out", |c, reply| {
+        windows::drop_out(c.window_id, c.payload, reply);
+    });
+    d.register("veld:window:detach", |c| {
+        Ok(windows::detach(c.window_id, c.payload))
+    });
+    d.register("veld:window:snapshot", |c| {
+        Ok(windows::snapshot(c.window_id, c.payload))
+    });
+    d.register("veld:window:tabs", |c| {
+        Ok(windows::tabs(c.window_id, c.payload))
+    });
+    d.register("veld:window:cycle-tab", |c| {
+        Ok(windows::cycle_tab(c.window_id, c.payload))
+    });
+    d.register("veld:window:take-adopted", |c| {
+        Ok(windows::take_adopted(c.window_id))
     });
 
     // A detached window's title bar: the active tab, since there is no top bar in
@@ -121,70 +153,21 @@ pub fn default_dispatch() -> Dispatch {
         Ok(Value::Bool(exists))
     });
 
-    // --- App ------------------------------------------------------------------
+    // --- App -------------------------------------------------------------------
 
-    // A nudge with no value; the daemon owns the settings document. The hook the
-    // settings poll (tray, dock badge, update schedule) attaches to; for now it
-    // only has to succeed, which is also what a shell that converges on its next
-    // poll anyway would do.
+    // A nudge with no value; the daemon owns the settings document, so this
+    // re-reads it rather than taking the page's word for what it says.
     d.register("veld:app:settings-changed", |_| {
+        app::settings_changed();
         commands::send(Command::SettingsChanged);
         Ok(Value::Null)
     });
-
-    // --- Window: stubbed for the window-state work ----------------------------
-    //
-    // Each answer is what makes /ide behave as it does against a shell that
-    // predates the channel (the page feature-detects, or tolerates the answer).
-
-    // Reporting which worktree the window shows feeds drop routing, which needs a
-    // second window to matter. `false` is "not registered", and the page does
-    // nothing different on it.
-    stub(&mut d, "veld:window:shows", json!(false));
-    // Legacy bundles only (worktree ownership is the daemon's for a current one).
-    // With the single window this shell opens today nothing can hold a worktree
-    // elsewhere, so granting is the honest answer; the arbitration over several
-    // windows comes with the window registry.
-    stub(&mut d, "veld:window:legacy-claim", json!({"ok": true}));
-    stub(&mut d, "veld:window:legacy-elsewhere", json!([]));
-    // Tab drags: no cross-window carrying yet, so a drag never starts one. Both
-    // answer `false`, which the page reads as "the shell did not take part" and
-    // keeps its own in-window drag.
-    stub(&mut d, "veld:window:drag-begin", json!(false));
-    stub(&mut d, "veld:window:drag-end", json!(false));
-    // No listener bookkeeping without drop routing.
-    stub(&mut d, "veld:window:drops-ready", json!(false));
-    stub(&mut d, "veld:window:drop-applied", json!(false));
-    // A tab released outside the window. `moved:false, opened:false` is the
-    // refusal the page already handles ("The desktop shell refused the
-    // request"): the tab stays where it is, which is the safe direction.
-    stub(
-        &mut d,
-        "veld:window:drop-out",
-        json!({"moved": false, "opened": false, "reason": "unsupported"}),
-    );
-    // Detach refuses, so the page leaves the tabs in its own layout rather than
-    // dropping them on the floor (it removes them only after an `opened:true`).
-    stub(
-        &mut d,
-        "veld:window:detach",
-        json!({"opened": false, "reason": "unsupported", "accepted": []}),
-    );
-    // Only a detached window reports a snapshot, and none can exist yet.
-    stub(&mut d, "veld:window:snapshot", json!(false));
-    // The strip report feeds cross-window cycling; with nothing retained the
-    // page falls back to cycling its own tabs, as it does in a browser tab.
-    stub(&mut d, "veld:window:tabs", json!(false));
-    stub(&mut d, "veld:window:cycle-tab", Value::Null);
-    // An empty hand-back queue.
-    stub(&mut d, "veld:window:take-adopted", json!([]));
-
-    // --- App: stubbed for the app-surfaces work -------------------------------
-
-    // No native notification or dock badge yet: `false` is "not shown", which the
-    // page already handles for a shell without notification support.
-    stub(&mut d, "veld:app:notify", json!(false));
-    stub(&mut d, "veld:app:set-badge", json!(false));
+    d.register("veld:app:notify", |c| {
+        Ok(Value::Bool(app::notify(c.window_id, c.payload)))
+    });
+    d.register("veld:app:set-badge", |c| {
+        Ok(Value::Bool(app::set_badge(c.window_id, c.payload)))
+    });
 
     d
 }
@@ -304,17 +287,46 @@ mod tests {
     }
 
     #[test]
-    fn stubs_answer_what_an_older_shell_would_have_led_the_page_to() {
+    fn a_window_the_shell_does_not_know_gets_the_refusal_each_handler_documents() {
         let d = default_dispatch();
-        let p = Value::Null;
+        let p = json!({"worktreeId": 1, "tabs": [{"id": "a", "kind": "terminal"}]});
         let call = Call {
-            window_id: 1,
+            window_id: 2_000_099,
             payload: &p,
         };
         let get = |c: &str| d.invoke(c, &call).unwrap().unwrap();
-        assert_eq!(get("veld:window:detach")["opened"], json!(false));
-        assert_eq!(get("veld:window:drop-out")["moved"], json!(false));
+        assert_eq!(get("veld:window:new")["reason"], json!("no-window"));
+        assert_eq!(get("veld:window:detach")["reason"], json!("no-window"));
+        assert_eq!(get("veld:window:shows"), json!(false));
+        assert_eq!(get("veld:window:drag-begin"), json!(false));
+        assert_eq!(get("veld:window:snapshot"), json!(false));
         assert_eq!(get("veld:window:cycle-tab"), Value::Null);
         assert_eq!(get("veld:window:take-adopted"), json!([]));
+        assert_eq!(get("veld:app:notify"), json!(false));
+        assert_eq!(get("veld:app:set-badge"), json!(false));
+    }
+
+    #[test]
+    fn drop_out_answers_only_through_the_deferred_path() {
+        let d = default_dispatch();
+        let p = Value::Null;
+        let call = Call {
+            window_id: 2_000_098,
+            payload: &p,
+        };
+        // Not callable as a plain handler: nothing could answer for it.
+        assert!(d.invoke("veld:window:drop-out", &call).is_none());
+        let answered = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = answered.clone();
+        let ok = d.invoke_async(
+            "veld:window:drop-out",
+            &call,
+            Box::new(move |r| *slot.borrow_mut() = Some(r)),
+        );
+        assert!(ok.is_ok());
+        assert_eq!(
+            answered.borrow().clone(),
+            Some(Ok(json!({"moved": false, "opened": false})))
+        );
     }
 }

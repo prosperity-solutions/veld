@@ -24,7 +24,7 @@ pub const DO_CLOSE_OWNS_TEARDOWN: bool = true;
 
 /// GPUI's native content view for a window: the parent of its CEF browser.
 #[derive(Clone, Copy, Debug)]
-pub struct Parent(*mut AnyObject);
+pub struct Parent(pub(crate) *mut AnyObject);
 
 /// What must happen in every browser-process start before CEF or GPUI is touched:
 /// see `nsapp`.
