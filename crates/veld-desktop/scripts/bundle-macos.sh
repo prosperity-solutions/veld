@@ -10,6 +10,9 @@
 # Usage: bundle-macos.sh [debug|release]
 #   CEF_PATH   a directory holding "Chromium Embedded Framework.framework", to
 #              skip the 145 MB download cef-dll-sys would otherwise make.
+#   VELD_NATIVE_REGISTER_SCHEME=1
+#              declare the `veld://` URL scheme in the app's Info.plist. Off by
+#              default: see the comment where it is applied.
 set -euo pipefail
 
 PROFILE="${1:-debug}"
@@ -92,6 +95,24 @@ fi
 
 cp "$TARGET/veld-desktop" "$APP/Contents/MacOS/$NAME"
 write_plist "$APP/Contents/Info.plist" "$NAME" "$ID" 0 "$ICON"
+
+# The `veld://` scheme, **only when asked for** (VELD_NATIVE_REGISTER_SCHEME=1),
+# which is for a bundle that is going to be installed as the app. The scheme is
+# the installed Electron app's today, and LaunchServices gives it to whichever
+# bundle registered last: a development bundle that carries it would take every
+# session link away from the app the user actually runs. The key is a property of
+# the bundle's Info.plist, so a `cargo run` (no bundle) can never register it, and
+# the app's handling of the links needs no registration to be testable.
+if [ "${VELD_NATIVE_REGISTER_SCHEME:-0}" = 1 ]; then
+  /usr/libexec/PlistBuddy \
+    -c "Add :CFBundleURLTypes array" \
+    -c "Add :CFBundleURLTypes:0 dict" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLName string $ID" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string veld" \
+    "$APP/Contents/Info.plist"
+  plutil -lint "$APP/Contents/Info.plist" >/dev/null
+fi
 
 cp -R "$CEF_FW" "$APP/Contents/Frameworks/"
 
