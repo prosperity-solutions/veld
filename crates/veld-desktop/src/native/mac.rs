@@ -691,3 +691,48 @@ pub fn tray_destroy() {
 pub fn tray_set_menu(entries: &[TrayEntry]) {
     tray_icon_mac::set_menu(entries);
 }
+
+// ---------------------------------------------------------------------------
+// Key events
+// ---------------------------------------------------------------------------
+
+/// NSEventTypeKeyDown.
+const NS_KEY_DOWN: usize = 10;
+
+/// The timestamp of `event` (an `NSEvent*`) as bits, when it is a key-down.
+fn stamp_of(event: *mut AnyObject) -> Option<u64> {
+    if event.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null NSEvent that AppKit or CEF handed to a handler that is
+    // still running, so it is alive for this call.
+    unsafe {
+        let kind: usize = msg_send![&*event, type];
+        if kind != NS_KEY_DOWN {
+            return None;
+        }
+        let at: f64 = msg_send![&*event, timestamp];
+        Some(at.to_bits())
+    }
+}
+
+/// The identity of the key event CEF reports in `on_pre_key_event` (`os_event` is
+/// the `NSEvent*`), for the chord dedupe.
+pub fn key_event_stamp(os_event: *mut u8) -> Option<u64> {
+    stamp_of(os_event.cast())
+}
+
+/// The identity of the key-down AppKit is dispatching right now, which is the
+/// event that triggered a menu key equivalent. `None` when the menu item was
+/// clicked (the current event is then a mouse event).
+pub fn current_key_stamp() -> Option<u64> {
+    // SAFETY: class calls on the main thread; `currentEvent` is nil or a live event.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return None;
+        }
+        let event: *mut AnyObject = msg_send![&*app, currentEvent];
+        stamp_of(event)
+    }
+}

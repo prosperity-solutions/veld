@@ -49,6 +49,8 @@ pub enum Command {
     App {
         command: veld_desktop_core::accelerators::AppCommand,
         window: Option<u64>,
+        /// The OS key event behind it, for the duplicate guard (`KeyDedupe`).
+        stamp: Option<u64>,
     },
     /// Bring a main window forward, opening one if none is left (the tray).
     FocusPrimary,

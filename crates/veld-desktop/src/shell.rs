@@ -29,7 +29,7 @@ use gpui::{
     WindowBounds, WindowOptions, div, point, px, rgb, size,
 };
 use serde_json::json;
-use veld_desktop_core::accelerators::{AppCommand, keystroke, next_zoom_level, tab_command};
+use veld_desktop_core::accelerators::{AppCommand, KeyDedupe, keystroke, next_zoom_level, tab_command};
 use veld_desktop_core::waiting_screen::{
     TICK_MS, WaitingTracker, installed_cli_path, is_executable_file, render_html,
 };
@@ -707,7 +707,11 @@ fn handle_command(cx: &mut App, command: Command) {
             .detach();
         }
         Command::NotifyClick(target) => app::notify_click(target),
-        Command::App { command, window } => dispatch(cx, command, window),
+        Command::App {
+            command,
+            window,
+            stamp,
+        } => dispatch_once(cx, command, window, stamp),
         Command::FocusPrimary => {
             cx.activate(true);
             windows::focus_primary();
@@ -774,6 +778,19 @@ fn say_window_cap() {
         format!("Veld Desktop is limited to {MAX_WINDOWS} windows."),
         "Close one and try again.".to_owned(),
     );
+}
+
+thread_local! {
+    static KEYS: RefCell<KeyDedupe> = RefCell::new(KeyDedupe::default());
+}
+
+/// [`dispatch`], unless this is the second sighting of a key event that already ran
+/// the command (the menu's key equivalent and a browser's `on_pre_key_event` see the
+/// same chord; see `KeyDedupe`).
+fn dispatch_once(cx: &mut App, command: AppCommand, window: Option<u64>, stamp: Option<u64>) {
+    if KEYS.with(|k| k.borrow_mut().first(command, stamp)) {
+        dispatch(cx, command, window);
+    }
 }
 
 /// Run an accelerator or a menu item. The one place both routes end up, so the
@@ -1171,7 +1188,9 @@ pub fn start(
 /// Route one menu action to [`dispatch`].
 macro_rules! route {
     ($cx:expr, $($action:ident => $command:ident),+ $(,)?) => {
-        $( $cx.on_action(|_: &act::$action, cx| dispatch(cx, AppCommand::$command, None)); )+
+        $( $cx.on_action(|_: &act::$action, cx| {
+            dispatch_once(cx, AppCommand::$command, None, crate::native::current_key_stamp())
+        }); )+
     };
 }
 

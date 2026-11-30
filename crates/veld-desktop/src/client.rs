@@ -404,7 +404,7 @@ wrap_keyboard_handler! {
             &self,
             _browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
-            _os_event: *mut u8,
+            os_event: *mut u8,
             _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let Some(event) = event else { return 0 };
@@ -420,6 +420,7 @@ wrap_keyboard_handler! {
                     commands::send(Command::App {
                         command,
                         window: Some(self.ctx.window_id),
+                        stamp: crate::native::key_event_stamp(os_event),
                     });
                     1
                 }

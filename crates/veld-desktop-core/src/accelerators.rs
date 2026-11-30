@@ -161,9 +161,66 @@ pub fn next_zoom_level(level: f64, command: AppCommand) -> f64 {
     }
 }
 
+/// Remembers the last keyboard event that ran a command, so one physical key
+/// press can never run it twice.
+///
+/// A chord has two routes in: the application menu's key equivalents (GPUI sets
+/// real `NSMenuItem` key equivalents) and a browser's `on_pre_key_event`. AppKit
+/// offers a key-down to the key window's view hierarchy before the main menu, and
+/// a browser that returns "handled" from `on_pre_key_event` makes its view claim
+/// the event, so in practice only one route fires. This does not rely on that
+/// ordering: both routes tag the command with the OS event's timestamp, and the
+/// second sighting of the same event is dropped.
+///
+/// The stamp is the `NSEvent` timestamp's bit pattern: equal for the one event,
+/// different for an auto-repeat (a new event, a new timestamp), so holding a
+/// chord still repeats. `None` (no OS event: a click on a menu row, a tray item,
+/// a platform without a menu path) is never a duplicate.
+#[derive(Debug, Default)]
+pub struct KeyDedupe {
+    last: Option<(AppCommand, u64)>,
+}
+
+impl KeyDedupe {
+    /// Whether this is the first sighting of `command` for the event `stamp`.
+    pub fn first(&mut self, command: AppCommand, stamp: Option<u64>) -> bool {
+        let Some(stamp) = stamp else { return true };
+        if self.last == Some((command, stamp)) {
+            return false;
+        }
+        self.last = Some((command, stamp));
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_key_event_runs_a_command_once_whichever_route_sees_it_first() {
+        let mut d = KeyDedupe::default();
+        assert!(d.first(AppCommand::NewTab, Some(10)));
+        assert!(!d.first(AppCommand::NewTab, Some(10)), "same event, second route");
+    }
+
+    #[test]
+    fn a_repeat_or_another_chord_is_a_new_event() {
+        let mut d = KeyDedupe::default();
+        assert!(d.first(AppCommand::ZoomIn, Some(1)));
+        assert!(d.first(AppCommand::ZoomIn, Some(2)), "auto-repeat has a new timestamp");
+        assert!(d.first(AppCommand::ZoomOut, Some(2)), "another command, same stamp");
+    }
+
+    #[test]
+    fn an_event_less_trigger_is_never_a_duplicate_and_never_hides_one() {
+        let mut d = KeyDedupe::default();
+        assert!(d.first(AppCommand::Quit, None));
+        assert!(d.first(AppCommand::Quit, None));
+        assert!(d.first(AppCommand::Quit, Some(5)));
+        assert!(d.first(AppCommand::Quit, None));
+        assert!(!d.first(AppCommand::Quit, Some(5)), "the click did not forget the key");
+    }
 
     #[test]
     fn the_file_menu_chords_are_the_ones_main_js_binds() {
