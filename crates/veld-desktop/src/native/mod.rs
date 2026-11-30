@@ -67,6 +67,13 @@ pub enum PressAction {
     Swallow,
 }
 
+/// A pointer event the pointer monitor reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerKind {
+    Move,
+    Up,
+}
+
 /// A rectangle the platform reports, or `None` when the window is gone.
 pub type Frame = Option<Bounds>;
 

@@ -7,7 +7,7 @@
 
 use veld_desktop_core::window_state::{Bounds, Display, Point};
 
-use super::{NotifyTarget, PressAction, TrayEntry};
+use super::{NotifyTarget, PointerKind, PressAction, TrayEntry};
 use crate::platform::Parent;
 
 pub fn cursor_position() -> Point {
@@ -44,6 +44,10 @@ pub fn miniaturize_window(_parent: Parent) {}
 pub fn raise_window(_parent: Parent) {}
 
 pub fn install_drag_monitor(_decide: fn(u64, f64, f64, bool) -> PressAction) {}
+
+/// No pointer monitor on X11: a drag armed over a pane does not forward its pointer
+/// there (documented gap; the page keeps the events its own view receives).
+pub fn install_pointer_monitor(_forward: fn(u64, PointerKind, f64, f64)) {}
 
 pub fn double_click_press() -> PressAction {
     PressAction::Pass

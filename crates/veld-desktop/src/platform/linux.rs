@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use cef::{Rect, RuntimeStyle, WindowInfo};
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use veld_desktop_core::window_state::Bounds;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
 use x11rb::rust_connection::RustConnection;
@@ -148,6 +149,37 @@ pub fn set_child_frame(child: NativeHandle, width: f64, height: f64) {
         conn.flush().ok()
     });
 }
+
+/// Put a pane's window at `b` (top-left origin, which X11 shares) in its parent.
+pub fn place_child(child: NativeHandle, _parent_height: f64, b: Bounds) {
+    with_connection(|conn| {
+        let aux = ConfigureWindowAux::new()
+            .x(b.x)
+            .y(b.y)
+            .width(b.width.max(1) as u32)
+            .height(b.height.max(1) as u32);
+        conn.configure_window(child as u32, &aux).ok()?;
+        conn.flush().ok()
+    });
+}
+
+/// Show or hide a pane's window (map / unmap keeps the page alive).
+pub fn set_child_visible(child: NativeHandle, visible: bool) {
+    with_connection(|conn| {
+        if visible {
+            conn.map_window(child as u32).ok()?;
+        } else {
+            conn.unmap_window(child as u32).ok()?;
+        }
+        conn.flush().ok()
+    });
+}
+
+/// Pane corners are not rounded on X11: a child window is a rectangle, and
+/// clipping it needs the Shape extension on a window CEF reparents and repaints
+/// itself. The page's own frame still draws rounded corners around the pane, and
+/// the pane's square corners show inside them (documented gap, not a failure).
+pub fn set_child_radius(_child: NativeHandle, _radius: f64) {}
 
 pub fn detach_child(_child: NativeHandle) {}
 

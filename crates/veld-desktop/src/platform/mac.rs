@@ -12,6 +12,8 @@ use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use veld_desktop_core::browser_pane::native_frame;
+use veld_desktop_core::window_state::Bounds;
 
 pub mod nsapp;
 
@@ -95,6 +97,65 @@ pub fn set_child_frame(child: NativeHandle, width: f64, height: f64) {
     unsafe {
         let _: () = msg_send![&*view, setAutoresizingMask: 0usize];
         let _: () = msg_send![&*view, setFrame: frame];
+    }
+}
+
+/// Put a pane's view at `b` (top-left origin, points) inside a parent of height
+/// `parent_height`.
+///
+/// The view is anchored to the parent's **top** (`NSViewMinYMargin`, a flexible
+/// bottom margin): AppKit's origin is bottom-left, so a window resize would
+/// otherwise slide every pane by the height change until the page's next bounds
+/// push, which arrives a frame later.
+pub fn place_child(child: NativeHandle, parent_height: f64, b: Bounds) {
+    let view = child as *mut AnyObject;
+    if view.is_null() {
+        return;
+    }
+    let f = native_frame(b, parent_height);
+    let frame = NSRect::new(
+        NSPoint::new(f.x, f.y_from_bottom),
+        NSSize::new(f.width, f.height),
+    );
+    // SAFETY: `child` is the live NSView `BrowserHost::window_handle` returned.
+    unsafe {
+        let _: () = msg_send![&*view, setAutoresizingMask: 8usize];
+        let _: () = msg_send![&*view, setFrame: frame];
+    }
+}
+
+/// Show or hide a pane's view. Hiding keeps its process and page alive; it is what
+/// lets the page paint a still over the spot while a menu is open.
+pub fn set_child_visible(child: NativeHandle, visible: bool) {
+    let view = child as *mut AnyObject;
+    if view.is_null() {
+        return;
+    }
+    // SAFETY: as `place_child`.
+    unsafe {
+        let _: () = msg_send![&*view, setHidden: !visible];
+    }
+}
+
+/// Round a pane's corners. CEF cannot clip a windowed browser to a radius, but its
+/// view is layer-backed, so the layer's own `cornerRadius` with `masksToBounds`
+/// clips what the compositor draws into it. Zero turns the mask off, which also
+/// keeps the layer from costing an offscreen pass for an unrounded pane.
+pub fn set_child_radius(child: NativeHandle, radius: f64) {
+    let view = child as *mut AnyObject;
+    if view.is_null() {
+        return;
+    }
+    // SAFETY: as `place_child`; the layer is nil only before `setWantsLayer:`,
+    // which is called first.
+    unsafe {
+        let _: () = msg_send![&*view, setWantsLayer: true];
+        let layer: *mut AnyObject = msg_send![&*view, layer];
+        if layer.is_null() {
+            return;
+        }
+        let _: () = msg_send![&*layer, setCornerRadius: radius];
+        let _: () = msg_send![&*layer, setMasksToBounds: radius > 0.0];
     }
 }
 

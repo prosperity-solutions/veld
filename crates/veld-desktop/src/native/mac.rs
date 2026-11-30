@@ -22,7 +22,7 @@ use objc2_user_notifications::{
 use veld_desktop_core::drag_region::{DoubleClickAction, double_click_action};
 use veld_desktop_core::window_state::{Bounds, Display, Point};
 
-use super::{NotifyTarget, PressAction, TrayAction, TrayEntry};
+use super::{NotifyTarget, PointerKind, PressAction, TrayAction, TrayEntry};
 use crate::commands::{self, Command};
 use crate::platform::Parent;
 
@@ -313,6 +313,62 @@ pub fn install_drag_monitor(decide: fn(u64, f64, f64, bool) -> PressAction) {
     unsafe {
         let monitor: *mut AnyObject = msg_send![class!(NSEvent),
             addLocalMonitorForEventsMatchingMask: 1u64 << 1,
+            handler: &*handler];
+        let _ = monitor;
+    }
+    std::mem::forget(handler);
+}
+
+/// Report the pointer's moves and releases in every shell window, once.
+///
+/// A pane's page is a native view of its own that owns the pointer inside its
+/// rect, so a drag the app page started (a screen-edge resize) goes quiet where it
+/// crosses one. While the page has armed forwarding (`veldDesktop.browser.drag`) it
+/// asks for the pointer back, and this is where it comes from: a local monitor sees
+/// every event the app is sent, before any view does. `forward` gets the window,
+/// the kind, and the position in the content view's points with a top-left origin.
+/// The events pass through untouched.
+pub fn install_pointer_monitor(forward: fn(u64, PointerKind, f64, f64)) {
+    static INSTALLED: Mutex<bool> = Mutex::new(false);
+    let Ok(mut installed) = INSTALLED.lock() else {
+        return;
+    };
+    if *installed {
+        return;
+    }
+    *installed = true;
+
+    let handler = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
+        // SAFETY: AppKit hands the monitor a live event, on the main thread.
+        unsafe {
+            let event_type: usize = msg_send![&*event, type];
+            let kind = match event_type {
+                2usize => PointerKind::Up,
+                5usize | 6usize => PointerKind::Move,
+                _ => return event,
+            };
+            let window: *mut AnyObject = msg_send![&*event, window];
+            if window.is_null() {
+                return event;
+            }
+            let view: *mut AnyObject = msg_send![&*window, contentView];
+            let Some(id) = window_for_view(view as usize) else {
+                return event;
+            };
+            let loc: NSPoint = msg_send![&*event, locationInWindow];
+            let p: NSPoint =
+                msg_send![&*view, convertPoint: loc, fromView: std::ptr::null::<AnyObject>()];
+            let bounds: NSRect = msg_send![&*view, bounds];
+            forward(id, kind, p.x, bounds.size.height - p.y);
+        }
+        event
+    });
+    // NSEventMask: LeftMouseUp (2), MouseMoved (5), LeftMouseDragged (6).
+    // SAFETY: the monitor and its block live for the life of the process.
+    unsafe {
+        let mask = (1u64 << 2) | (1u64 << 5) | (1u64 << 6);
+        let monitor: *mut AnyObject = msg_send![class!(NSEvent),
+            addLocalMonitorForEventsMatchingMask: mask,
             handler: &*handler];
         let _ = monitor;
     }
