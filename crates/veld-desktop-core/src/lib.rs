@@ -8,6 +8,7 @@
 //! `cargo test --workspace` must not pay for. Keeping the rules here means
 //! they are tested on every CI run, on every platform, without either.
 
+pub mod accelerators;
 pub mod base_background;
 pub mod browser_menu;
 pub mod dock_badge;
@@ -15,8 +16,11 @@ pub mod focus_steal;
 pub mod permissions;
 pub mod safe_area;
 pub mod session_links;
+pub mod skew_notice;
+pub mod tray_menu;
 pub mod tray_visibility;
 pub mod update_policy;
 pub mod validate;
 pub mod waiting_screen;
+pub mod window_set;
 pub mod window_state;
