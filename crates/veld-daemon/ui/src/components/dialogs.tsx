@@ -175,9 +175,9 @@ export function Modal(props: {
 }
 
 /** Shared submit plumbing: disables the button, surfaces the API error. */
-function useSubmit(action: () => Promise<void>) {
+function useSubmit(action: () => Promise<void>, initialError: string | null = null) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialError);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -874,28 +874,70 @@ export function chooseAgent(
 /** The least of the prompt field a short window squeezes it to: about three rows. */
 const PROMPT_FLOOR = "5rem";
 
+/**
+ * Everything the New worktree dialog holds, as it was at the click.
+ *
+ * The dialog closes on the click and the create finishes behind it (see
+ * `ide/creatingWorktrees.ts`), so a refusal that used to land under the button
+ * — a branch that already exists, an alias another window just took — now
+ * arrives after the dialog is gone. This is what reopens it on the same
+ * answers, files included, with the refusal where it always was. The raw state,
+ * not the body sent: a name the dialog generated stays generated, so a retry
+ * renumbers it instead of insisting on the one that clashed.
+ */
+export interface NewWorktreeFields {
+  name: string;
+  prompt: string;
+  attachments: PromptAttachment[];
+  agent: string | null;
+  chosenMode: "prompt" | "manual" | null;
+  mode: SourceMode;
+  localBranch: string;
+  remoteRef: string;
+  startPoint: string;
+  fromPath: string;
+  carryOver: boolean;
+  branchEdit: string | null;
+  marker: { emoji: string; color: string };
+  outfitPick: string | null;
+}
+
+/** What the New worktree dialog asks for: the daemon's create body, plus the
+ *  agent, prompt and files this client opens once the checkout exists. */
+export interface NewWorktreeRequest {
+  branch: string;
+  create_branch: boolean;
+  source: CreateWorktreeSource;
+  alias?: string;
+  display_name?: string;
+  name_chosen?: boolean;
+  emoji?: string;
+  marker_color?: string;
+  /** The outfit profile to pin it to; absent follows the clone's. */
+  outfit?: string;
+  /** The `ide.panes[].id` to open in the new checkout, or absent for none.
+   *  Only ever sent alongside a `prompt` — see the dialog's own note. */
+  agent?: string;
+  /** What to type into that pane once it is ready. Absent when the user left
+   *  the field empty, which is the "just give me the checkout" case. */
+  prompt?: string;
+  /** Files to paste after the prompt, as paths — see `ide/promptAttachments.ts`.
+   *  Like `prompt`, an instruction to this client and never sent to the daemon. */
+  attachments?: IncomingFile[];
+}
+
 export function NewWorktreeDialog(props: {
-  onCreate: (body: {
-    branch: string;
-    create_branch: boolean;
-    source: CreateWorktreeSource;
-    alias?: string;
-    display_name?: string;
-    name_chosen?: boolean;
-    emoji?: string;
-    marker_color?: string;
-    /** The outfit profile to pin it to; absent follows the clone's. */
-    outfit?: string;
-    /** The `ide.panes[].id` to open in the new checkout, or absent for none.
-     *  Only ever sent alongside a `prompt` — see the dialog's own note. */
-    agent?: string;
-    /** What to type into that pane once it is ready. Absent when the user left
-     *  the field empty, which is the "just give me the checkout" case. */
-    prompt?: string;
-    /** Files to paste after the prompt, as paths — see `ide/promptAttachments.ts`.
-     *  Like `prompt`, an instruction to this client and never sent to the daemon. */
-    attachments?: IncomingFile[];
-  }) => Promise<void | { keepDraft: true }>;
+  /**
+   * Start the create. **Returns once it is under way, not once it is done** —
+   * the dialog closes on that, and `fields` is how the caller reopens it if the
+   * create fails later (`restore`). Throws only for a create it could not start.
+   */
+  onCreate: (body: NewWorktreeRequest, fields: NewWorktreeFields) => void;
+  /**
+   * A create this dialog started that failed after it closed: reopen on the
+   * answers it was sent with and say why. Absent for every fresh open.
+   */
+  restore?: { fields: NewWorktreeFields; error: string };
   /** The repo whose branches the source picker lists. */
   repoRoot: string;
   /**
@@ -974,7 +1016,10 @@ export function NewWorktreeDialog(props: {
   createFrom: GitCreateFrom;
   onClose: () => void;
 }) {
-  const [name, setName] = useState("");
+  /** The answers a failed create was sent with, read once at mount like every
+   *  other seed below. */
+  const restored = props.restore?.fields;
+  const [name, setName] = useState(restored?.name ?? "");
   /**
    * outfit's state for the repo, read fresh at open — never the remembered answer
    * the top bar uses, since `required` and `default` decide what is sent. Only
@@ -984,7 +1029,7 @@ export function NewWorktreeDialog(props: {
   const { state: outfitState, loading: outfitLoading } = useOutfitState(props.repoRoot, false);
   /** The profile picked, or `null` until the user touches it — the preselection
    *  is derived from the state, so it cannot be stale when the state lands. */
-  const [outfitPick, setOutfitPick] = useState<string | null>(null);
+  const [outfitPick, setOutfitPick] = useState<string | null>(restored?.outfitPick ?? null);
   const outfitChoice =
     outfitPick ?? (outfitReady(outfitState) ? initialOutfitChoice(outfitState) : null);
   /**
@@ -995,7 +1040,7 @@ export function NewWorktreeDialog(props: {
    * is what this dialog did before it grew a prompt, and nothing is launched —
    * see [`launch`].
    */
-  const [prompt, setPrompt] = useState(props.promptDraft);
+  const [prompt, setPrompt] = useState(restored?.prompt ?? props.promptDraft);
   /**
    * The draft this dialog opened on, frozen at mount.
    *
@@ -1007,10 +1052,15 @@ export function NewWorktreeDialog(props: {
    * note is about is how this dialog *opened*, which is a value, not a
    * comparison against a moving one.
    */
-  const [openedWith] = useState(props.promptDraft);
+  // Not on a reopen: the prompt is the one just sent, not one kept from last
+  // time, and the refusal under the button already says why it is back.
+  const [openedWith] = useState(restored ? "" : props.promptDraft);
   const restoredDraft = openedWith.trim() !== "";
   /** Files going with the prompt — see `ide/promptAttachments.ts`. Not drafted. */
-  const [attachments, setAttachments] = useState<PromptAttachment[]>([]);
+  const [attachments, setAttachments] = useState<PromptAttachment[]>(
+    // Re-keyed, so the counter below cannot mint an id one of them holds.
+    () => restored?.attachments.map((a, i) => ({ ...a, id: `r${i}` })) ?? [],
+  );
   /** The row of files' height, which the prompt's box adds to its floor. */
   const [stripHeight, setStripHeight] = useState(0);
   /** Why the last add left some files out, said under the list until the next
@@ -1066,7 +1116,7 @@ export function NewWorktreeDialog(props: {
    * in — so the default is the project's stated preference, and a dialog that
    * opened on "pick one" would make the common case a click it does not need.
    */
-  const [agent, setAgent] = useState<string | null>(null);
+  const [agent, setAgent] = useState<string | null>(restored?.agent ?? null);
   /**
    * The mode being worked in, or `null` while the chooser is up.
    *
@@ -1075,7 +1125,7 @@ export function NewWorktreeDialog(props: {
    * setting is written alongside (see `pickMode`) but is not what this reads.
    */
   const [chosenMode, setChosenMode] = useState<"prompt" | "manual" | null>(
-    props.newMode === "ask" ? null : props.newMode,
+    restored ? restored.chosenMode : props.newMode === "ask" ? null : props.newMode,
   );
   /** Switch mode, and record it as this user's default for the next create. */
   const pickMode = (next: "prompt" | "manual") => {
@@ -1100,14 +1150,14 @@ export function NewWorktreeDialog(props: {
    * its source.
    */
   const [mode, setMode] = useState<SourceMode>(
-    props.spinOffFrom ? "worktree" : "new_branch",
+    restored?.mode ?? (props.spinOffFrom ? "worktree" : "new_branch"),
   );
   /** The chosen local branch (`local_branch`), exactly as git has it. */
-  const [localBranch, setLocalBranch] = useState("");
+  const [localBranch, setLocalBranch] = useState(restored?.localBranch ?? "");
   /** The chosen remote-tracking ref (`remote_branch`), e.g. `origin/feat/x`. */
-  const [remoteRef, setRemoteRef] = useState("");
+  const [remoteRef, setRemoteRef] = useState(restored?.remoteRef ?? "");
   /** The ref a `new_branch` is cut from, or `""` for the default base. */
-  const [startPoint, setStartPoint] = useState("");
+  const [startPoint, setStartPoint] = useState(restored?.startPoint ?? "");
   /**
    * The chosen spin-off source's **path**, which is also what goes on the wire.
    *
@@ -1120,7 +1170,9 @@ export function NewWorktreeDialog(props: {
    * the client trust the same identity the daemon does (`worktrees.path` is
    * `UNIQUE`), so the two cannot disagree.
    */
-  const [fromPath, setFromPath] = useState(props.spinOffFrom?.path ?? "");
+  const [fromPath, setFromPath] = useState(
+    restored?.fromPath ?? props.spinOffFrom?.path ?? "",
+  );
   /**
    * Whether a spin-off reproduces the source's uncommitted work.
    *
@@ -1128,9 +1180,9 @@ export function NewWorktreeDialog(props: {
    * working from where it is", and the branch already carries the commits — so
    * leaving the working state behind is the surprising half, not carrying it.
    */
-  const [carryOver, setCarryOver] = useState(true);
+  const [carryOver, setCarryOver] = useState(restored?.carryOver ?? true);
   /** A branch the user typed, or `null` while it still follows the name. */
-  const [branchEdit, setBranchEdit] = useState<string | null>(null);
+  const [branchEdit, setBranchEdit] = useState<string | null>(restored?.branchEdit ?? null);
   const loaded = useMarkerChoices();
   const { branches, loadError: branchesError } = useRepoBranches(props.repoRoot);
   /**
@@ -1143,11 +1195,12 @@ export function NewWorktreeDialog(props: {
    * as nothing picked and leaves the daemon's own assignment in charge if the fetch
    * never resolves.
    */
-  const [marker, setMarker] = useState<{ emoji: string; color: string }>({
-    emoji: "",
-    color: "",
-  });
-  const drawn = useRef(false);
+  const [marker, setMarker] = useState<{ emoji: string; color: string }>(
+    restored?.marker ?? { emoji: "", color: "" },
+  );
+  // A reopen keeps the marker it was sent with — the user saw it, and may have
+  // picked it — unless the lists had not arrived then and nothing was drawn.
+  const drawn = useRef(restored !== undefined && restored.marker.emoji !== "");
   useEffect(() => {
     if (drawn.current || !loaded.choices || !loaded.colors) return;
     drawn.current = true;
@@ -1161,17 +1214,11 @@ export function NewWorktreeDialog(props: {
   }, [loaded.choices, loaded.colors]);
   const chosen = marker;
 
-  /** The alias this dialog has submitted and is waiting on. While a create is
-   *  in flight the 5s `refresh()` poll can already surface the checkout it is
-   *  creating (the daemon registers the row before its response returns), so
-   *  `takenAliases` starts containing exactly the alias being made and the
-   *  courtesy check below lights up against the dialog's *own* creation — a
-   *  slow `git fetch origin` make that a seconds-long, confusing red error on
-   *  a create that then finishes fine. Set at submit, cleared only when the
-   *  create *fails* (the dialog stays open; a poll may then legitimately show
-   *  a sibling that really does collide). On success the dialog closes, so it
-   *  staying set across the reorder/refresh that follow is exactly the window
-   *  it exists to silence. */
+  /** The alias this dialog has just submitted. The caller adds an in-flight
+   *  create's alias to `takenAliases` (so the *next* dialog cannot hand it out
+   *  again), and this dialog may render once more before it unmounts — without
+   *  this, that last frame would flash a collision against its own creation.
+   *  Cleared if the create could not start and the dialog stays open. */
   const [pendingAlias, setPendingAlias] = useState<string | null>(null);
   const taken = takenExcluding(props.takenAliases, pendingAlias);
   /**
@@ -1302,62 +1349,68 @@ export function NewWorktreeDialog(props: {
   const promptHasNoAgent =
     shownMode === "prompt" && hasPayload && agentId === null;
   const formRef = useRef<HTMLFormElement>(null);
-  const { busy, error, submit } = useSubmit(() => {
+  const { busy, error, submit } = useSubmit(async () => {
     // Recorded at submit, not on every keystroke in the picker: what is worth
     // remembering is the agent a create actually used.
     if (launch !== null) props.onAgentPicked(launch.agent);
-    // Captured at submit, before the daemon's response: this is the alias the
-    // in-flight create is about to make, and it must not read as a collision
-    // when the poll catches up with the daemon mid-request.
     setPendingAlias(alias);
-    return props
-      .onCreate({
-        branch,
-        // Still sent, and derived from the mode rather than from its own
-        // checkbox: it is the whole wire contract of a daemon older than
-        // `source`, and every mode but `local_branch` creates the branch.
-        create_branch: mode !== "local_branch",
-        source,
-        // Always explicit, never left to the daemon's branch-derived default: the name
-        // is the primary field, so a checkout must end up called what the dialog said
-        // it would be. It also means a collision is a 409 that created nothing rather
-        // than a silent `-2` suffix.
-        alias,
-        // What the rail will show. Sent even when it happens to equal the alias:
-        // "the name is what you typed" is one rule, and a dialog that silently
-        // stops storing it once you type something already slug-shaped is two.
-        display_name: displayName,
-        // A typed name is the user's, and no agent renames it; a borrowed one is
-        // there until the agent names the checkout after its task.
-        name_chosen: !autoNamed,
-        // Always sent when a list resolved, so the checkout wears what the dialog
-        // showed. Empty only while the fetch is in flight, where the daemon's own
-        // assignment is the honest fallback.
-        emoji: chosen.emoji || undefined,
-        marker_color: chosen.color || undefined,
-        // Absent unless a profile is chosen: that key is what pins the checkout.
-        outfit: outfitForCreate(outfitState, outfitChoice),
-        // See `launch`: the pane and the text travel together or not at all.
-        agent: launch?.agent,
-        prompt: launch?.prompt,
-        attachments: launch?.attachments.map((a) => ({ file: a.file, path: a.path })),
-      })
-      .then((result) => {
-        // `keepDraft`: the create ran but the prompt did not (outfit failed).
-        // **Cleared by a create that carried it, not by any create.** Typing a
-        // prompt, changing your mind and making a plain checkout instead leaves
-        // an intention you have not spent — so it is still there next time.
-        if (launch !== null && !result?.keepDraft) props.onPromptDraft("");
-      })
-      .catch((e) => {
-        // The create is no longer in flight. The dialog stays open on failure,
-        // so the courtesy check must be truthful again: if the daemon's own
-        // refresh now lists a sibling, that is a real collision worth saying.
-        // The draft is deliberately *not* cleared here either.
-        setPendingAlias(null);
-        throw e;
-      });
-  });
+    try {
+      props.onCreate(
+        {
+          branch,
+          // Still sent, and derived from the mode rather than from its own
+          // checkbox: it is the whole wire contract of a daemon older than
+          // `source`, and every mode but `local_branch` creates the branch.
+          create_branch: mode !== "local_branch",
+          source,
+          // Always explicit, never left to the daemon's branch-derived default: the name
+          // is the primary field, so a checkout must end up called what the dialog said
+          // it would be. It also means a collision is a 409 that created nothing rather
+          // than a silent `-2` suffix.
+          alias,
+          // What the rail will show. Sent even when it happens to equal the alias:
+          // "the name is what you typed" is one rule, and a dialog that silently
+          // stops storing it once you type something already slug-shaped is two.
+          display_name: displayName,
+          // A typed name is the user's, and no agent renames it; a borrowed one is
+          // there until the agent names the checkout after its task.
+          name_chosen: !autoNamed,
+          // Always sent when a list resolved, so the checkout wears what the dialog
+          // showed. Empty only while the fetch is in flight, where the daemon's own
+          // assignment is the honest fallback.
+          emoji: chosen.emoji || undefined,
+          marker_color: chosen.color || undefined,
+          // Absent unless a profile is chosen: that key is what pins the checkout.
+          outfit: outfitForCreate(outfitState, outfitChoice),
+          // See `launch`: the pane and the text travel together or not at all.
+          agent: launch?.agent,
+          prompt: launch?.prompt,
+          attachments: launch?.attachments.map((a) => ({ file: a.file, path: a.path })),
+        },
+        {
+          name,
+          prompt,
+          attachments,
+          agent,
+          chosenMode,
+          mode,
+          localBranch,
+          remoteRef,
+          startPoint,
+          fromPath,
+          carryOver,
+          branchEdit,
+          marker,
+          outfitPick,
+        },
+      );
+    } catch (e) {
+      // Only a create that could not even start lands here — the dialog is
+      // still open on it. Everything later is the caller's to report.
+      setPendingAlias(null);
+      throw e;
+    }
+  }, props.restore?.error ?? null);
 
   /** See [`defaultBase`]. */
   const base = defaultBase({

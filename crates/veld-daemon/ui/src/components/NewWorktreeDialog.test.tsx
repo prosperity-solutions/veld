@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { OutfitState, PaneSpec, Worktree } from "../api";
 import { render } from "../shared/testRender";
-import { NewWorktreeDialog } from "./dialogs";
+import { NewWorktreeDialog, type NewWorktreeFields } from "./dialogs";
 
 /**
  * The New worktree dialog's prompt attachments, rendered.
@@ -58,12 +58,18 @@ type Body = Parameters<Parameters<typeof NewWorktreeDialog>[0]["onCreate"]>[0];
 
 function open(
   pathOf: (file: File) => string | null = () => null,
-  extra: { sources?: Worktree[]; spinOffFrom?: Worktree } = {},
+  extra: {
+    sources?: Worktree[];
+    spinOffFrom?: Worktree;
+    restore?: { fields: NewWorktreeFields; error: string };
+    promptDraft?: string;
+  } = {},
 ) {
-  const onCreate = vi.fn<(body: Body) => Promise<void>>(() => Promise.resolve());
+  const onCreate = vi.fn<(body: Body, fields: NewWorktreeFields) => void>();
   render(
     <NewWorktreeDialog
       onCreate={onCreate}
+      restore={extra.restore}
       repoRoot="/repo"
       sources={extra.sources ?? []}
       spinOffFrom={extra.spinOffFrom}
@@ -72,7 +78,7 @@ function open(
       newMode="prompt"
       onNewModeChange={() => {}}
       rememberedAgent=""
-      promptDraft=""
+      promptDraft={extra.promptDraft ?? ""}
       onPromptDraft={() => {}}
       onAgentPicked={() => {}}
       pathOf={pathOf}
@@ -450,5 +456,70 @@ describe("NewWorktreeDialog outfit", () => {
     fireEvent.click(await screen.findByRole("combobox", { name: "Outfit" }));
     expect(await screen.findByRole("option", { name: "peter", hidden: true })).toBeTruthy();
     expect(screen.queryByText(/AGENTS\.md/)).toBeNull();
+  });
+});
+
+/**
+ * The dialog closes on the click and the create finishes behind it
+ * (`ide/creatingWorktrees.ts`), so a refusal arrives after the dialog is gone.
+ * What brings it back is the fields handed over with the create — pinned here,
+ * because losing one of them is silent: the dialog just reopens a little
+ * emptier than it closed.
+ */
+describe("NewWorktreeDialog background create", () => {
+  test("the click hands over what the dialog holds, files included", async () => {
+    const { onCreate } = open((f) => `/Users/me/${f.name}`);
+    fireEvent.change(screen.getByRole("textbox", { name: "Prompt" }), {
+      target: { value: "Fix the login loop" },
+    });
+    fireEvent.drop(surface(), fileDrag([png()]));
+    const create = screen.getByRole("button", { name: "Create worktree" });
+    await waitFor(() => expect((create as HTMLButtonElement).disabled).toBe(false));
+    await act(async () => {
+      fireEvent.click(create);
+    });
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    const fields = onCreate.mock.calls[0][1];
+    expect(fields.prompt).toBe("Fix the login loop");
+    expect(fields.attachments.map((a) => a.name)).toEqual(["shot.png"]);
+    expect(fields.chosenMode).toBe("prompt");
+  });
+
+  test("a failed create reopens on its answers, with the refusal", async () => {
+    const shot = png();
+    open(undefined, {
+      // A different draft in storage: the restored prompt must win over it.
+      promptDraft: "something else",
+      restore: {
+        error: "a branch named 'fix-login' already exists",
+        fields: {
+          name: "Fix login",
+          prompt: "Fix the login loop",
+          attachments: [
+            { id: "a0", name: "shot.png", path: "/Users/me/shot.png", copiedFrom: null, file: shot, image: true },
+          ],
+          agent: "claude",
+          chosenMode: "prompt",
+          mode: "new_branch",
+          localBranch: "",
+          remoteRef: "",
+          startPoint: "",
+          fromPath: "",
+          carryOver: true,
+          branchEdit: null,
+          marker: { emoji: "🦊", color: "" },
+          outfitPick: null,
+        },
+      },
+    });
+    expect(screen.getByText("a branch named 'fix-login' already exists")).toBeTruthy();
+    expect(
+      (screen.getByRole("textbox", { name: "Prompt" }) as HTMLTextAreaElement).value,
+    ).toBe("Fix the login loop");
+    // Prompt mode shows the name as the summary line, not as a field.
+    expect(screen.getByText(/Named 'Fix login'\./)).toBeTruthy();
+    expect(screen.getByText("shot.png")).toBeTruthy();
+    // The prompt is the one just sent, not one kept from an earlier session.
+    expect(screen.queryByText(/Prompt kept from last time/)).toBeNull();
   });
 });

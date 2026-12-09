@@ -49,6 +49,19 @@ import {
 import { pruneRunHistory } from "./shared/runHistory";
 import { recallLastAgent, rememberLastAgent } from "./ide/lastAgent";
 import { recallPromptDraft, rememberPromptDraft } from "./ide/promptDraft";
+import { CreatingView } from "./components/CreatingView";
+import { land, takeOff } from "./ide/flight";
+import {
+  clearsDraft,
+  createSteps,
+  creatingIn,
+  draftForNewDialog,
+  hideCreating,
+  newProgressKey,
+  originPhrase,
+  takenWhileCreating,
+  type CreatingWorktree,
+} from "./ide/creatingWorktrees";
 import {
   applyTerminalPrefs,
   type QueuedFile,
@@ -208,7 +221,14 @@ import { RunsMode } from "./runs/RunsMode";
 import { PaneArea, type PaneAreaHandle } from "./panes/PaneArea";
 import type { RunPaneContext } from "./panes/RunPanes";
 import { OutfitMenu } from "./components/OutfitMenu";
-import { notifyDone, notifyError, notifyRedirect, notifyTerminal, showSystemNotification } from "./shared/notify";
+import {
+  notifyAction,
+  notifyDone,
+  notifyError,
+  notifyRedirect,
+  notifyTerminal,
+  showSystemNotification,
+} from "./shared/notify";
 import {
   JoinRequestRow,
   RunSharePanel,
@@ -382,6 +402,8 @@ import {
   MoveLaneWorktreesDialog,
   type BatchMoveTarget,
   NewWorktreeDialog,
+  type NewWorktreeFields,
+  type NewWorktreeRequest,
   RemoveRepoDialog,
   RenameWorktreeDialog,
   TrashLaneWorktreesDialog,
@@ -992,7 +1014,14 @@ type DialogState =
   /** `spinOffFrom` set means the ⋯ menu's "Spin off…" opened it, so the
    *  dialog starts on that checkout as its source rather than on the default
    *  new-branch create. */
-  | { kind: "new-worktree"; lane: string; spinOffFrom?: Worktree }
+  | {
+      kind: "new-worktree";
+      lane: string;
+      spinOffFrom?: Worktree;
+      /** Set when a create failed after the dialog closed: reopen on its
+       *  answers, with the refusal under the button. */
+      restore?: { fields: NewWorktreeFields; error: string };
+    }
   | { kind: "sharing" }
   | { kind: "rename"; worktree: Worktree }
   /**
@@ -1458,7 +1487,23 @@ function AppInner(props: {
     // `usePromotions` builds no project cards until it is.
     settings,
   });
-  const worktrees = useMemo(() => repo?.worktrees ?? [], [repo]);
+  /**
+   * New worktrees this window is still waiting on — see
+   * `ide/creatingWorktrees.ts` for why the dialog no longer waits with them.
+   * State, because the rail draws a row for each.
+   */
+  const [creating, setCreating] = useState<CreatingWorktree[]>([]);
+  /**
+   * The project's worktrees **less the ones still being made** (`hideCreating`).
+   * Filtered here rather than in the rail so that nothing in the window can
+   * reach a checkout whose hook or outfit has not run: the rail, ⌘K and the
+   * keyboard's up/down all read this list. Each in-flight create has its own
+   * row and view instead.
+   */
+  const worktrees = useMemo(
+    () => hideCreating(repo?.worktrees ?? [], creating),
+    [repo, creating],
+  );
   // Mirrored, like `layoutsRef` below, so an effect can read the current list
   // without being *keyed* on it: this list is replaced on every 5s poll, and the
   // claim effect that reads it must not re-run on that cadence. Assigned during
@@ -1889,6 +1934,17 @@ function AppInner(props: {
   }, []);
 
   /**
+   * The create whose row is open in place of a worktree — its key, or `null`.
+   * A row being created opens like any other, on a click: it shows what the
+   * create is doing, and when it is done the window moves on to the worktree
+   * it became. Create itself leaves this alone — the window stays where it was.
+   * Any other selection closes it (`selectWorktree`, `switchToProject`).
+   */
+  const [openCreate, setOpenCreate] = useState<string | null>(null);
+  const openCreateRef = useRef(openCreate);
+  openCreateRef.current = openCreate;
+
+  /**
    * Show a worktree — or go to the window that already is.
    *
    * A worktree has one set of panes and one window showing them, so this asks
@@ -1917,6 +1973,7 @@ function AppInner(props: {
     // A detached window shows one dock of a worktree its origin owns; it is a
     // satellite of that claim and never makes one of its own.
     if (chromeless) {
+      setOpenCreate(null);
       setActiveRepoRoot(w.repo_root);
       setActiveWtKey(String(w.id));
       setShownId(w.id);
@@ -1965,6 +2022,7 @@ function AppInner(props: {
       }
       return false;
     }
+    setOpenCreate(null);
     setActiveRepoRoot(w.repo_root);
     setActiveWtKey(String(w.id));
     // Both, and `grantedRef` is not redundant: it is what stops a reconnect
@@ -2896,6 +2954,7 @@ function AppInner(props: {
    */
   const switchToProject = (root: string) => {
     const target = reposRef.current.find((r) => r.root === root);
+    setOpenCreate(null);
     setActiveRepoRoot(root);
     setActiveWtKey(
       worktreeKeyToReopen(
@@ -3530,11 +3589,383 @@ function AppInner(props: {
 
   const closeDialog = () => setDialog({ kind: DIALOG_NONE });
 
+  // ---- creates in flight --------------------------------------------------
+  // (`creating` itself is declared beside `worktrees`, which it filters.)
+  const creatingSeq = useRef(0);
+  /**
+   * Refused creates whose dialog has yet to come back, oldest first. One
+   * reopens as soon as its project is on screen with no dialog open — at once,
+   * usually; after the dialog in the way closes, or on the way back to its
+   * project, otherwise. A ref, because nothing renders from it; the tick is
+   * what makes the effect below look again when one is added.
+   */
+  const reopenQueue = useRef<{ repoRoot: string; reopen: () => void }[]>([]);
+  const [reopenTick, setReopenTick] = useState(0);
+  /** The open create, when it belongs to the project on screen. */
+  const openCreating =
+    openCreate === null
+      ? undefined
+      : creating.find((c) => c.key === openCreate && c.repoRoot === repo?.root);
+  /**
+   * The worktree the top bar speaks for: none while a "being created" view is
+   * open. `worktree` is still the one from before the row was clicked, and the
+   * bar's name, run controls and extensions would otherwise act on a worktree
+   * that is no longer on screen.
+   */
+  const barWorktree = openCreating ? null : worktree;
+
+  /**
+   * Hand a create from the dialog to the background: record it, close the
+   * dialog, and let [`runCreate`] finish it. Synchronous on purpose — the click
+   * is answered in the same frame, and nothing a create does after this needs
+   * the dialog, or the person, any more.
+   */
+  const startCreate = (
+    repoRoot: string,
+    lane: string,
+    spinOffFrom: Worktree | undefined,
+    body: NewWorktreeRequest,
+    fields: NewWorktreeFields,
+  ) => {
+    const listed = reposRef.current.find((r) => r.root === repoRoot)?.worktrees ?? [];
+    const createFromOrigin = gitCreateFrom(settingsRef.current ?? {}) === "origin";
+    const entry: CreatingWorktree = {
+      key: `create-${++creatingSeq.current}`,
+      repoRoot,
+      lane,
+      branch: body.branch,
+      alias: body.alias ?? body.branch,
+      label: body.display_name || body.alias || body.branch,
+      emoji: body.emoji ?? "",
+      markerColor: body.marker_color ?? "",
+      prompt: body.prompt ?? "",
+      existingIds: new Set(listed.map((w) => w.id)),
+      progressKey: newProgressKey(),
+      startedAt: Date.now(),
+      steps: createSteps(body.source, { createFromOrigin, outfit: body.outfit !== undefined }),
+      origin: originPhrase(body.source, {
+        createFromOrigin,
+        spinOffLabel: spinOffFrom ? worktreeLabel(spinOffFrom) : undefined,
+      }),
+      agentLabel:
+        body.agent === undefined || body.prompt === undefined
+          ? null
+          : (worktreeRef.current?.ide.panes.find((p) => p.id === body.agent)?.label ??
+            body.agent),
+      attachmentNames: (body.attachments ?? []).map((f) => f.file.name),
+    };
+    // The dialog flies into the row that takes its place (`ide/flight.ts`)
+    // and the window stays where it is: the flight is the cue to where the
+    // new worktree is, and the person goes there when they choose to — a
+    // click on the row opens its "being created" view.
+    takeOff(entry.key);
+    setCreating((cur) => [...cur, entry]);
+    closeDialog();
+    // Nothing waits on this promise, so an unexpected throw past the request
+    // (a refresh, the reorder, a toast) would otherwise leave its row spinning
+    // and its checkout hidden for good.
+    runCreate(entry, spinOffFrom, body, fields).catch((e: unknown) => {
+      setCreating((cur) => cur.filter((c) => c.key !== entry.key));
+      setOpenCreate((cur) => (cur === entry.key ? null : cur));
+      notifyError(`Could not finish creating ${entry.label}`, e);
+    });
+  };
+
+  /**
+   * The create itself, from the request to the row in its place.
+   *
+   * Everything here used to run with the dialog open over it. Now it runs after
+   * the dialog has gone, which changes two things about how it ends:
+   *
+   * - **It moves the window only to a person waiting for it.** Create leaves
+   *   the window where it was; a click on the new row opens its "being
+   *   created" view, and while that view is still the one open, the worktree
+   *   replaces it the moment it exists. Anyone else is working on something
+   *   else, and pulling them out of it is the opposite of not blocking them, so
+   *   a toast says it is ready and opens it on click.
+   * - **A refusal reopens the dialog** with everything it was sent with, the
+   *   same way it used to stay open. When another dialog, or another project,
+   *   is in the way, it waits for that to clear (`reopenQueue`) — a toast that
+   *   faded in five seconds was too thin a thread back to a prompt and its
+   *   files.
+   */
+  const runCreate = async (
+    entry: CreatingWorktree,
+    spinOffFrom: Worktree | undefined,
+    body: NewWorktreeRequest,
+    fields: NewWorktreeFields,
+  ) => {
+    const drop = () => setCreating((cur) => cur.filter((c) => c.key !== entry.key));
+    /**
+     * Whether the person is watching this create: they opened its view from
+     * the row and it is still the one open, in its project. A dialog over it
+     * does not count against that — the view said the worktree opens there,
+     * and swapping it in behind a dialog disturbs nothing in the dialog.
+     */
+    const watching = () =>
+      activeRepoRootRef.current === entry.repoRoot && openCreateRef.current === entry.key;
+    let created: CreatedWorktree;
+    // **Split before the spread.** `agent` and `prompt` are instructions
+    // to *this client* about what to open once the checkout exists; the
+    // daemon has no field for either. Spreading `body` whole posted them
+    // to `/api/worktrees` anyway — TypeScript exempts spread properties
+    // from its excess-property check, so nothing complained, and serde
+    // dropped them silently because `CreateWorktreeBody` does not
+    // `deny_unknown_fields`. That sent the user's prompt to the daemon
+    // for no reason, and left a create that would 422 the day anyone
+    // added that attribute (as two other bodies in `desktop.rs` already
+    // have).
+    // `attachments` likewise: they are `File`s for the pane to paste,
+    // and a `File` spread into a JSON body serialises as `{}`.
+    const { agent, prompt, attachments, ...create } = body;
+    try {
+      created = await api.createWorktree({
+        repo_root: entry.repoRoot,
+        lane: entry.lane,
+        ...create,
+        progress_key: entry.progressKey,
+      });
+    } catch (e) {
+      // A create can fail *after* `git worktree add` has succeeded — the
+      // alias rename losing a race, or the lane vanishing mid-flight. Refresh
+      // before the row is released, so what does exist is on screen while the
+      // user reads why the rest did not — a retry would otherwise hit
+      // "<path> already exists" with no way forward.
+      await refresh();
+      drop();
+      // Its view goes with it; the dialog, or the toast, says why.
+      setOpenCreate((cur) => (cur === entry.key ? null : cur));
+      const restore = { fields, error: e instanceof Error ? e.message : String(e) };
+      // Queued either way; the effect below opens it now if nothing is in the
+      // way, and otherwise as soon as nothing is.
+      reopenQueue.current.push({
+        repoRoot: entry.repoRoot,
+        reopen: () => setDialog({ kind: "new-worktree", lane: entry.lane, spinOffFrom, restore }),
+      });
+      setReopenTick((n) => n + 1);
+      const title = `Could not create ${entry.label}`;
+      if (activeRepoRootRef.current !== entry.repoRoot) {
+        notifyAction({
+          color: "red",
+          title,
+          message: restore.error,
+          hint: "Click to go back to its dialog",
+          onClick: () => switchToProject(entry.repoRoot),
+        });
+      } else if (dialogRef.current.kind !== DIALOG_NONE) {
+        notifyError(title, `${restore.error} — its dialog reopens when this one closes.`);
+      }
+      return;
+    }
+    // **Resolved against the checkout that now exists**, not against the
+    // list the dialog offered. Those came from the worktree the user was
+    // looking at, and `ide.panes` is read from each checkout's own
+    // `veld.json` — a branch that removes the pane, or that lands on a
+    // machine missing its `requires_bin`, must not leave the prompt
+    // waiting for a pane nothing will open.
+    if (agent !== undefined && prompt !== undefined) {
+      const spec = created.ide.panes.find((p) => p.id === agent);
+      if (created.outfit?.error || created.git_cow?.post_checkout_error) {
+        // Not started, and the draft is kept (see the outfit and hook
+        // toasts below): nothing may run in a profile the user did not
+        // choose, or in a checkout whose post-checkout hook — the
+        // clone's default outfit profile among others — did not run.
+        // Keeps the toast owner below as the single report.
+      } else if (spec !== undefined && paneTakesPrompt(spec)) {
+        pendingAgentRef.current.set(created.id, {
+          spec,
+          prompt,
+          attachments: attachments ?? [],
+          repoRoot: entry.repoRoot,
+        });
+      } else {
+        // The checkout is made and is perfectly usable; only the agent
+        // did not start. Reported, and the create still counts as made.
+        notifyError(
+          // The label where there is one, the id only when the pane is
+          // gone from this checkout's config and there is no label left
+          // to name it by.
+          `Could not start ${spec?.label ?? agent} in ${worktreeLabel(created)}`,
+          new Error(
+            spec === undefined
+              ? "this checkout's veld.json does not declare that pane"
+              : spec.available
+                ? "this checkout's veld.json no longer declares it as an agent"
+                // The fallback text is unreachable on any payload the
+              // daemon actually sends — `available: false` is defined as
+              // `missing` being non-empty — and is kept because this is
+              // the only place that would otherwise render an empty
+              // reason if the two ever disagreed.
+              : `needs ${(spec.missing ?? []).join(", ") || "a missing executable"}`,
+          ),
+        );
+      }
+    }
+    // What the carry-over did, said out loud.
+    //
+    // **The failure case is the reason this is here at all.** The
+    // checkout is created — and about to be registered — before its
+    // uncommitted work is reproduced, so a create that returns 200 with
+    // `carry_over.error` set is a worktree that exists *without* the
+    // changes, and the dialog has already closed on what looks like a
+    // plain success. Silence there is the one outcome that loses
+    // somebody's work without telling them.
+    const carried = created.carry_over;
+    // `null` means the count could not be read, which is not zero —
+    // see `CarryOverReport.files`. Every message below therefore has a
+    // countless form, and the "nothing arrived" case is `0` alone.
+    const n = carried?.files ?? null;
+    const files = n === null ? null : `${n} file${n === 1 ? "" : "s"}`;
+    if (carried?.error) {
+      // A non-zero count alongside an error is a **partial** apply: the
+      // working-tree pass landed and the staged pass did not, or the
+      // first failed midway. The daemon reports the two separately so
+      // this message can too — a flat "did not come across" would deny
+      // work sitting in the new checkout and send the user to re-do it.
+      notifyError(
+        n === 0
+          ? `${worktreeLabel(created)} was created, but its changes did not come across`
+          : files === null
+            ? `${worktreeLabel(created)} was created, but its changes may not have come across`
+            : `${worktreeLabel(created)} was created, but only ${files} of its changes came across`,
+        carried.error,
+      );
+    } else if (carried?.drifted) {
+      // Not a failure: the changes arrived. But something wrote the
+      // source while it was being read, so what arrived is a mixture
+      // of two moments and the user is the only one who can tell
+      // whether that matters.
+      notifyRedirect(
+        `${files === null ? "Carried the changes" : `Carried ${files}`} across, but the source changed while it was being read — check ${worktreeLabel(created)}`,
+      );
+    } else if (carried && n !== 0) {
+      // `n === null` lands here too, and must: a carry-over that
+      // succeeded is worth confirming even without a number.
+      notifyDone(
+        `Carried ${files ?? "the changes"} across to ${worktreeLabel(created)}`,
+      );
+    }
+    // The worktree exists either way. An `outfit.error` means it follows
+    // the clone's profile instead of the one asked for — said out loud,
+    // for the same reason as the carry-over above.
+    if (created.outfit?.error) {
+      notifyError(
+        `${worktreeLabel(created)} was created, but outfit could not apply the ${created.outfit.profile} profile; no agent was started`,
+        created.outfit.error,
+      );
+    }
+    // git-cow (`worktree.gitCow`): the checkout exists either way. A failed
+    // hook is what plain `git worktree add` would have refused the create
+    // over; a fallback is a full-size checkout where a clone was expected,
+    // which otherwise only the daemon log would know.
+    if (created.git_cow?.post_checkout_error) {
+      notifyError(
+        `${worktreeLabel(created)} was created, but its post-checkout hook failed${agent !== undefined && prompt !== undefined ? "; no agent was started" : ""}`,
+        created.git_cow.post_checkout_error,
+      );
+    } else if (created.git_cow?.fallback) {
+      // Its own toast, not a redirect: that slot holds one message, and
+      // a drifted carry-over's notice above must stay readable.
+      notifyError(
+        `${worktreeLabel(created)} is a full checkout, not a copy-on-write clone (Settings → Git → Copy-on-write worktrees: Off stops trying)`,
+        created.git_cow.fallback,
+      );
+    }
+    // Newest first, in the section it was created into. Unplaced rows sort
+    // last (`WT_ORDER`), so a new checkout used to appear at the bottom of
+    // a long lane — furthest from the "＋" that was just clicked, and
+    // furthest from the row the user is about to work in. The order is
+    // computed from the list *plus* the created row rather than after a
+    // refresh, because `worktrees` here is this render's list and would
+    // still be the pre-create one. Read through `reposRef` and for the
+    // create's own project: by now the window may be showing another.
+    //
+    // Only the rows that were **already hand-placed**, plus this one.
+    // `moveWorktree` returns the whole repo's order, and writing that
+    // would give a `sort_position` to every unplaced row in every
+    // section — one click of any "＋" silently freezing the label sort
+    // repo-wide, and falsifying the promise that what you have not
+    // placed stays alphabetical. `reorder_worktrees` clears the
+    // positions it is not given, so the omitted rows stay unplaced,
+    // which is exactly the state they should keep.
+    const target = reposRef.current.find((r) => r.root === entry.repoRoot);
+    const siblings = (target?.worktrees ?? []).filter((w) => w.id !== created.id);
+    const placed = new Set(
+      siblings.filter((w) => w.sort_position !== null).map((w) => w.path),
+    );
+    const order = moveWorktree(
+      railGroups([...siblings, created], asLaneRows(target?.lanes ?? [])),
+      created.path,
+      entry.lane,
+      0,
+    );
+    if (order) {
+      try {
+        await api.reorderWorktrees(
+          entry.repoRoot,
+          order.order.filter((p) => p === created.path || placed.has(p)),
+        );
+      } catch (e) {
+        // The worktree exists and is usable; only its position is wrong.
+        // Reported, and the create still counts as made.
+        notifyError("Could not place the new worktree", e);
+      }
+    }
+    await refresh();
+    drop();
+    // The prompt's draft is not cleared here: the agent it is for starts only
+    // when the worktree is first shown, which may be after a reload — see
+    // `pendingAgentRef`, whose consumer clears it.
+    if (watching()) {
+      // Batched with `drop` above: the "being created" view hands over to
+      // the worktree it became in one frame, with no blank one between.
+      setOpenCreate(null);
+      setActiveWtKey(String(created.id));
+      return;
+    }
+    const row = created;
+    notifyAction({
+      color: "green",
+      title: `${worktreeLabel(created)} is ready`,
+      message: pendingAgentRef.current.has(created.id)
+        ? "Its agent starts with your prompt when you open it."
+        : "The new worktree is in the rail.",
+      hint: "Click to open",
+      onClick: () => {
+        const listed = allWorktreesRef.current.find((w) => w.id === row.id);
+        if (listed) void selectWorktreeRef.current(listed);
+      },
+    });
+  };
+
   // `dialog` is read inside the listener but deliberately not a dependency —
   // rebinding a window listener on every dialog change is wasteful, so the
   // current value comes through a ref instead.
   const dialogRef = useRef(dialog);
   dialogRef.current = dialog;
+  // Drains `reopenQueue`, one dialog at a time: the next waits for this one to
+  // close, which re-runs the effect.
+  //
+  // **Never in the turn that closed the last dialog.** A dialog closed by Esc
+  // closes in a discrete event whose effects React runs before the event has
+  // finished bubbling, so the window's own Esc handler then found the reopened
+  // dialog open and closed it again — seen on the dev stack, as a dialog that
+  // never came back. Waiting out the closing dialog's exit transition also lets
+  // a dialog of the same kind mount afresh, on its restored fields.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `reopenTick` is the "look again" signal, read through the queue it counts
+  useEffect(() => {
+    if (dialog.kind !== DIALOG_NONE) return;
+    if (!reopenQueue.current.some((r) => r.repoRoot === activeRepoRoot)) return;
+    const timer = window.setTimeout(() => {
+      // Something opened in the meantime: this effect runs again once it closes.
+      if (dialogRef.current.kind !== DIALOG_NONE) return;
+      const i = reopenQueue.current.findIndex((r) => r.repoRoot === activeRepoRoot);
+      if (i < 0) return;
+      const [next] = reopenQueue.current.splice(i, 1);
+      next.reopen();
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [dialog.kind, activeRepoRoot, reopenTick]);
   // Key routing with a terminal on screen, since it is not what it looks like:
   // xterm binds keydown on its own textarea and calls preventDefault +
   // stopPropagation for every key it consumes, so for a focused terminal this
@@ -3978,13 +4409,18 @@ function AppInner(props: {
    * than state because nothing renders from it — it is a one-shot fact handed
    * from a click to the next seed, and re-rendering on it would only make the
    * hand-off visible.
+   *
+   * **Keyed by worktree, not a single slot.** Creates run in the background now
+   * (`runCreate`), so two can finish before either checkout is opened, and a
+   * finished create no longer opens its checkout when the person has moved on —
+   * its agent waits here until they do.
    */
-  const pendingAgentRef = useRef<{
-    worktreeId: number;
-    spec: PaneSpec;
-    prompt: string;
-    attachments: QueuedFile[];
-  } | null>(null);
+  const pendingAgentRef = useRef(
+    new Map<
+      number,
+      { spec: PaneSpec; prompt: string; attachments: QueuedFile[]; repoRoot: string }
+    >(),
+  );
   const [layouts, setLayouts] = useState<Record<number, PaneLayout>>(() =>
     loadLayouts(layoutSlot, windowSeed, windowRestored, chromeless),
   );
@@ -4093,8 +4529,7 @@ function AppInner(props: {
     }
     // The agent pane the create dialog asked for, if this is that worktree.
     // Read once, here, so every branch below agrees about whether there is one.
-    const wanted =
-      pendingAgentRef.current?.worktreeId === id ? pendingAgentRef.current : null;
+    const wanted = pendingAgentRef.current.get(id) ?? null;
     // Through the ref, not `layouts`: this effect is keyed on the selection
     // alone, so the render's `layouts` can be a commit behind a layout that has
     // just been adopted — and re-fetching one already on screen would restore an
@@ -4255,8 +4690,17 @@ function AppInner(props: {
           }
         }
       }
-      if (wanted !== null && pendingAgentRef.current === wanted) {
-        pendingAgentRef.current = null;
+      if (wanted !== null && pendingAgentRef.current.get(id) === wanted) {
+        pendingAgentRef.current.delete(id);
+        // **The draft goes when its prompt does**, here and not when the create
+        // returned: until this moment the prompt lived only in this map, and a
+        // reload in between would have lost it. Only if the draft is still this
+        // prompt — a dialog opened meanwhile may have written a newer one. A
+        // prompt that never got this far (outfit or hook failed, pane gone)
+        // keeps its draft for a retry.
+        if (clearsDraft(recallPromptDraft(window.localStorage, wanted.repoRoot), wanted.prompt)) {
+          rememberPromptDraft(window.localStorage, wanted.repoRoot, "");
+        }
         agentTab = configPaneTab(wanted.spec);
         // Queued before the pane can mount, which is what makes the prompt
         // arrive on this pane's *first* launch rather than on whatever it is
@@ -7847,14 +8291,14 @@ function AppInner(props: {
         modeSwitch={modeSwitch}
         repos={repos}
         repo={repo}
-        worktree={worktree}
+        worktree={barWorktree}
         gitStatus={repo?.git ?? null}
         updateMain={updateMain}
         updatingMain={updatingMain}
         startConfig={
-          worktree && canRunWorktreeNow(worktree) ? (
+          barWorktree && canRunWorktreeNow(barWorktree) ? (
             <StartConfig
-              worktree={worktree}
+              worktree={barWorktree}
               value={storedStart}
               opened={startConfigOpen}
               onOpen={() => setStartConfigOpen(true)}
@@ -7867,44 +8311,44 @@ function AppInner(props: {
                 setStartConfigOpen(false);
                 const shouldStart = startAfterDone.current;
                 startAfterDone.current = false;
-                if (shouldStart && worktree) startWorktree(worktree);
+                if (shouldStart && barWorktree) startWorktree(barWorktree);
               }}
             />
           ) : null
         }
-        canStart={worktree ? canStartWorktree(worktree) : false}
+        canStart={barWorktree ? canStartWorktree(barWorktree) : false}
         // A bound run that has ended is not "running": ■ would have nothing to
         // stop, and ▶ starts that same environment again (`startRunName`).
         running={!!run?.live && status !== "stopped"}
-        pending={pendingForRun(worktree, run?.name)}
-        spinner={spinnerAction(pendingForRun(worktree, run?.name), run)}
+        pending={pendingForRun(barWorktree, run?.name)}
+        spinner={spinnerAction(pendingForRun(barWorktree, run?.name), run)}
         run={run}
         runSelect={
-          worktree && canRunWorktreeNow(worktree) ? (
+          barWorktree && canRunWorktreeNow(barWorktree) ? (
             <RunSelect
-              // Remounts per worktree, which is what actually enforces the
+              // Remounts per barWorktree, which is what actually enforces the
               // "reveal ended runs for this opening only" rule: React reconciles
               // this element by position, so without a key the component keeps its
-              // `showEnded` state across menu closes *and* worktree switches, and
-              // one click leaked the reveal to every later worktree in the window.
-              key={worktree.path}
+              // `showEnded` state across menu closes *and* barWorktree switches, and
+              // one click leaked the reveal to every later barWorktree in the window.
+              key={barWorktree.path}
               runs={runs}
               selected={run}
               missing={pick.missing}
               // Keyed on the *chosen* name, which is the one that may not exist
               // yet — `run` is the fallback, and its marker says nothing about the
               // start this window just fired.
-              pending={pendingForRun(worktree, selectedRunName || run?.name)}
+              pending={pendingForRun(barWorktree, selectedRunName || run?.name)}
               siblingStatus={siblingStatus}
               // Straight through, `null` included: `null` means the config could
               // not be read, which `startOriginLabel` renders as "cannot compare"
               // rather than as "the preset was deleted".
-              presets={worktree.presets}
-              startName={anotherNameFor(worktree)}
-              startLabel={startSelectionLabel(effectiveStart, worktree)}
-              canStartAnother={canStartAnother(worktree)}
+              presets={barWorktree.presets}
+              startName={anotherNameFor(barWorktree)}
+              startLabel={startSelectionLabel(effectiveStart, barWorktree)}
+              canStartAnother={canStartAnother(barWorktree)}
               onStartAnother={() =>
-                startWorktree(worktree, anotherNameFor(worktree))
+                startWorktree(barWorktree, anotherNameFor(barWorktree))
               }
               onSelect={setSelectedRunName}
               // Disabled when the selector has nothing to offer: fewer than two
@@ -7912,19 +8356,19 @@ function AppInner(props: {
               // stays enabled when `canStartAnother` — a coding agent's run under
               // a non-auto name is exactly that case — so "start another run"
               // (the auto/alias name) stays reachable from the menu.
-              disabled={runs.length < 2 && !canStartAnother(worktree)}
+              disabled={runs.length < 2 && !canStartAnother(barWorktree)}
             />
           ) : null
         }
         runSelectDisabled={
-          !worktree ||
-          !canRunWorktreeNow(worktree) ||
-          (runs.length < 2 && !canStartAnother(worktree))
+          !barWorktree ||
+          !canRunWorktreeNow(barWorktree) ||
+          (runs.length < 2 && !canStartAnother(barWorktree))
         }
         urls={urls}
         sharing={sharingSurface}
         onShowBlankBrowser={layout && showBlankBrowser}
-        extensions={worktree?.ide.extensions ?? []}
+        extensions={barWorktree?.ide.extensions ?? []}
         onOpenInPane={layout ? openUrlInPane : undefined}
         showWorking={activity.showWorking}
         elsewhere={elsewhere}
@@ -7939,9 +8383,9 @@ function AppInner(props: {
         // The bound run, named explicitly: the top bar is the run-level surface,
         // and ■ here must end the run whose name the selector is showing — never
         // whichever one `activeRun` would have picked.
-        onStart={() => worktree && startOrOpenPicker(worktree)}
-        onStop={() => worktree && stopWorktree(worktree, run)}
-        onRestart={() => worktree && restartWorktree(worktree, run)}
+        onStart={() => barWorktree && startOrOpenPicker(barWorktree)}
+        onStop={() => barWorktree && stopWorktree(barWorktree, run)}
+        onRestart={() => barWorktree && restartWorktree(barWorktree, run)}
         controls={topBarControls}
         overflowMenu={overflowMenu}
         configVarsButton={configVarsButton}
@@ -8034,8 +8478,13 @@ function AppInner(props: {
           )}
           <Rail
             worktrees={worktrees}
+            creating={repo ? creating.filter((c) => c.repoRoot === repo.root) : []}
+            openCreate={openCreating?.key ?? null}
+            onOpenCreate={setOpenCreate}
             lanes={laneRows}
-            active={worktree}
+            // While a create's row is open, it is the selected one, not the
+            // worktree behind it.
+            active={openCreating ? null : worktree}
             envs={envs}
             settings={settings}
             wide={railWide}
@@ -8080,7 +8529,21 @@ function AppInner(props: {
               PTY sessions another client is driving, and an attach *takes a
               session over*: the exact failure the arbitration exists to
               prevent. */}
-          {claimBlocked ? (
+          {openCreating ? (
+            // A row being created, opened: what it is doing, until it is the
+            // worktree. Ahead of `claimBlocked` — it holds no claim and
+            // attaches to nothing, so there is nothing for that to guard.
+            <CreatingView
+              key={openCreating.key}
+              entry={openCreating}
+              mark={
+                <WorktreeMark
+                  settings={settings}
+                  worktree={{ emoji: openCreating.emoji, marker_color: openCreating.markerColor }}
+                />
+              }
+            />
+          ) : claimBlocked ? (
             // Every worktree is on screen in another client. Saying so beats the
             // alternative above — rendering a set of panes that belongs to
             // another window, and taking its shells on the way.
@@ -8194,7 +8657,15 @@ function AppInner(props: {
             (w) => !w.trashed_at && !isDeleting(w) && !isDiscovered(w),
           )}
           spinOffFrom={dialog.spinOffFrom}
-          takenAliases={worktrees.map((w) => w.alias)}
+          // Plus every alias a create still in flight is about to make: the
+          // checkout is not listed yet, and a generated name must not clash
+          // with it.
+          takenAliases={takenWhileCreating(
+            worktrees.map((w) => w.alias),
+            creating,
+            repo.root,
+          )}
+          restore={dialog.restore}
           lane={dialog.lane}
           usedBy={markerUsedBy.emoji}
           colorUsedBy={markerUsedBy.color}
@@ -8220,202 +8691,21 @@ function AppInner(props: {
           // Also per project and also this client's own storage — see
           // `ide/promptDraft.ts`. Read here rather than in an effect because the
           // dialog seeds its field from it once, at mount.
-          promptDraft={recallPromptDraft(window.localStorage, repo.root)}
+          // The draft outlives the click until its create succeeds, so it is
+          // offered again only if it is not a prompt already on its way.
+          promptDraft={draftForNewDialog(
+            recallPromptDraft(window.localStorage, repo.root),
+            creating,
+            repo.root,
+          )}
           onPromptDraft={(text) =>
             rememberPromptDraft(window.localStorage, repo.root, text)
           }
-          onCreate={async (body) => {
-            let created: CreatedWorktree;
-            // **Split before the spread.** `agent` and `prompt` are instructions
-            // to *this client* about what to open once the checkout exists; the
-            // daemon has no field for either. Spreading `body` whole posted them
-            // to `/api/worktrees` anyway — TypeScript exempts spread properties
-            // from its excess-property check, so nothing complained, and serde
-            // dropped them silently because `CreateWorktreeBody` does not
-            // `deny_unknown_fields`. That sent the user's prompt to the daemon
-            // for no reason, and left a create that would 422 the day anyone
-            // added that attribute (as two other bodies in `desktop.rs` already
-            // have).
-            // `attachments` likewise: they are `File`s for the pane to paste,
-            // and a `File` spread into a JSON body serialises as `{}`.
-            const { agent, prompt, attachments, ...create } = body;
-            try {
-              created = await api.createWorktree({
-                repo_root: repo.root,
-                lane: dialog.lane,
-                ...create,
-              });
-            } catch (e) {
-              // A create can fail *after* `git worktree add` has succeeded — the
-              // alias rename losing a race, or the lane vanishing mid-flight.
-              // The dialog reports the error and stays open, but without this the
-              // row it did create stayed invisible until the next 5s poll, and
-              // pressing Create again hit "<path> already exists" with no way
-              // forward. Refresh first, so what exists is on screen while the
-              // user reads why the rest did not.
-              await refresh();
-              throw e;
-            }
-            // **Resolved against the checkout that now exists**, not against the
-            // list the dialog offered. Those came from the worktree the user was
-            // looking at, and `ide.panes` is read from each checkout's own
-            // `veld.json` — a branch that removes the pane, or that lands on a
-            // machine missing its `requires_bin`, must not leave the prompt
-            // waiting for a pane nothing will open.
-            if (agent !== undefined && prompt !== undefined) {
-              const spec = created.ide.panes.find((p) => p.id === agent);
-              if (created.outfit?.error || created.git_cow?.post_checkout_error) {
-                // Not started, and the draft is kept (see the outfit and hook
-                // toasts below): nothing may run in a profile the user did not
-                // choose, or in a checkout whose post-checkout hook — the
-                // clone's default outfit profile among others — did not run.
-                // Keeps the toast owner below as the single report.
-              } else if (spec !== undefined && paneTakesPrompt(spec)) {
-                pendingAgentRef.current = {
-                  worktreeId: created.id,
-                  spec,
-                  prompt,
-                  attachments: attachments ?? [],
-                };
-              } else {
-                // The checkout is made and is perfectly usable; only the agent
-                // did not start. Reported rather than thrown, so the dialog
-                // closes on a create that succeeded.
-                notifyError(
-                  // The label where there is one, the id only when the pane is
-                  // gone from this checkout's config and there is no label left
-                  // to name it by.
-                  `Could not start ${spec?.label ?? agent} in ${worktreeLabel(created)}`,
-                  new Error(
-                    spec === undefined
-                      ? "this checkout's veld.json does not declare that pane"
-                      : spec.available
-                        ? "this checkout's veld.json no longer declares it as an agent"
-                        // The fallback text is unreachable on any payload the
-                      // daemon actually sends — `available: false` is defined as
-                      // `missing` being non-empty — and is kept because this is
-                      // the only place that would otherwise render an empty
-                      // reason if the two ever disagreed.
-                      : `needs ${(spec.missing ?? []).join(", ") || "a missing executable"}`,
-                  ),
-                );
-              }
-            }
-            // What the carry-over did, said out loud.
-            //
-            // **The failure case is the reason this is here at all.** The
-            // checkout is created — and about to be registered — before its
-            // uncommitted work is reproduced, so a create that returns 200 with
-            // `carry_over.error` set is a worktree that exists *without* the
-            // changes, and the dialog has already closed on what looks like a
-            // plain success. Silence there is the one outcome that loses
-            // somebody's work without telling them.
-            const carried = created.carry_over;
-            // `null` means the count could not be read, which is not zero —
-            // see `CarryOverReport.files`. Every message below therefore has a
-            // countless form, and the "nothing arrived" case is `0` alone.
-            const n = carried?.files ?? null;
-            const files = n === null ? null : `${n} file${n === 1 ? "" : "s"}`;
-            if (carried?.error) {
-              // A non-zero count alongside an error is a **partial** apply: the
-              // working-tree pass landed and the staged pass did not, or the
-              // first failed midway. The daemon reports the two separately so
-              // this message can too — a flat "did not come across" would deny
-              // work sitting in the new checkout and send the user to re-do it.
-              notifyError(
-                n === 0
-                  ? `${worktreeLabel(created)} was created, but its changes did not come across`
-                  : files === null
-                    ? `${worktreeLabel(created)} was created, but its changes may not have come across`
-                    : `${worktreeLabel(created)} was created, but only ${files} of its changes came across`,
-                carried.error,
-              );
-            } else if (carried?.drifted) {
-              // Not a failure: the changes arrived. But something wrote the
-              // source while it was being read, so what arrived is a mixture
-              // of two moments and the user is the only one who can tell
-              // whether that matters.
-              notifyRedirect(
-                `${files === null ? "Carried the changes" : `Carried ${files}`} across, but the source changed while it was being read — check ${worktreeLabel(created)}`,
-              );
-            } else if (carried && n !== 0) {
-              // `n === null` lands here too, and must: a carry-over that
-              // succeeded is worth confirming even without a number.
-              notifyDone(
-                `Carried ${files ?? "the changes"} across to ${worktreeLabel(created)}`,
-              );
-            }
-            // The worktree exists either way. An `outfit.error` means it follows
-            // the clone's profile instead of the one asked for — said out loud,
-            // for the same reason as the carry-over above.
-            if (created.outfit?.error) {
-              notifyError(
-                `${worktreeLabel(created)} was created, but outfit could not apply the ${created.outfit.profile} profile; no agent was started`,
-                created.outfit.error,
-              );
-            }
-            // git-cow (`worktree.gitCow`): the checkout exists either way. A failed
-            // hook is what plain `git worktree add` would have refused the create
-            // over; a fallback is a full-size checkout where a clone was expected,
-            // which otherwise only the daemon log would know.
-            if (created.git_cow?.post_checkout_error) {
-              notifyError(
-                `${worktreeLabel(created)} was created, but its post-checkout hook failed${agent !== undefined && prompt !== undefined ? "; no agent was started" : ""}`,
-                created.git_cow.post_checkout_error,
-              );
-            } else if (created.git_cow?.fallback) {
-              // Its own toast, not a redirect: that slot holds one message, and
-              // a drifted carry-over's notice above must stay readable.
-              notifyError(
-                `${worktreeLabel(created)} is a full checkout, not a copy-on-write clone (Settings → Git → Copy-on-write worktrees: Off stops trying)`,
-                created.git_cow.fallback,
-              );
-            }
-            // Newest first, in the section it was created into. Unplaced rows sort
-            // last (`WT_ORDER`), so a new checkout used to appear at the bottom of
-            // a long lane — furthest from the "＋" that was just clicked, and
-            // furthest from the row the user is about to work in. The order is
-            // computed from the list *plus* the created row rather than after a
-            // refresh, because `worktrees` here is this render's list and would
-            // still be the pre-create one.
-            //
-            // Only the rows that were **already hand-placed**, plus this one.
-            // `moveWorktree` returns the whole repo's order, and writing that
-            // would give a `sort_position` to every unplaced row in every
-            // section — one click of any "＋" silently freezing the label sort
-            // repo-wide, and falsifying the promise that what you have not
-            // placed stays alphabetical. `reorder_worktrees` clears the
-            // positions it is not given, so the omitted rows stay unplaced,
-            // which is exactly the state they should keep.
-            const placed = new Set(
-              worktrees.filter((w) => w.sort_position !== null).map((w) => w.path),
-            );
-            const order = moveWorktree(
-              railGroups([...worktrees, created], laneRows),
-              created.path,
-              dialog.lane,
-              0,
-            );
-            if (order) {
-              try {
-                await api.reorderWorktrees(
-                  repo.root,
-                  order.order.filter((p) => p === created.path || placed.has(p)),
-                );
-              } catch (e) {
-                // The worktree exists and is usable; only its position is wrong.
-                // Reported, not thrown — throwing would keep the create dialog
-                // open over a create that succeeded.
-                notifyError("Could not place the new worktree", e);
-              }
-            }
-            await refresh();
-            setActiveWtKey(String(created.id));
-            closeDialog();
-            // The prompt was never sent anywhere; keep the draft for a retry.
-            if (created.outfit?.error || created.git_cow?.post_checkout_error)
-              return { keepDraft: true };
-          }}
+          // Returns at once: the dialog closes on the click and the create
+          // finishes behind it — see `startCreate`.
+          onCreate={(body, fields) =>
+            startCreate(repo.root, dialog.lane, dialog.spinOffFrom, body, fields)
+          }
         />
       )}
       {dialog.kind === "remove-repo" && (
@@ -9935,7 +10225,15 @@ function handoffNote(w: Worktree, review: boolean): string {
 }
 
 function Rail(props: {
+  /** Already without the checkouts still being made (`App`'s `worktrees`). */
   worktrees: Worktree[];
+  /** This project's creates still in flight: a placeholder row each — see
+   *  `ide/creatingWorktrees.ts`. */
+  creating: CreatingWorktree[];
+  /** The create whose row is open, by its key — see `openCreate` in `App`. */
+  openCreate: string | null;
+  /** Open a create's row: show what it is doing. */
+  onOpenCreate: (key: string) => void;
   /** The daemon's lane rows **as sent** — the repo's groups plus the reserved
    *  row holding the ungrouped section's place in the order. The rail is the one
    *  consumer that needs the latter, which is why this is not `realLanes`. */
@@ -10992,7 +11290,52 @@ function Rail(props: {
                 and a "drop here" placeholder under one would be a second, taller
                 thing on screen than the section it belongs to. The drop still
                 lands — the section itself is the target. */}
-            {!folded && canDropOn(group) && group.worktrees.length === 0 && (
+            {/* A create in flight, where its row is going to land: the top of
+                the section whose "＋" was clicked, wearing the marker the dialog
+                showed. **It opens like any row** — onto what the create is
+                doing (`CreatingView`) — and the dialog lands on it (`land`). */}
+            {!folded &&
+              group.addable &&
+              creatingIn(props.creating, group.lane).map((c) => (
+                <div
+                  key={c.key}
+                  ref={(el) => {
+                    if (el) land(c.key, el);
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  aria-current={props.openCreate === c.key ? true : undefined}
+                  className={`wt-row creating${props.openCreate === c.key ? " active" : ""}${props.wide ? "" : " slim"}`}
+                  title={`${c.label} — being created`}
+                  aria-busy="true"
+                  onClick={() => props.onOpenCreate(c.key)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      props.onOpenCreate(c.key);
+                    }
+                  }}
+                >
+                  {props.wide ? (
+                    <>
+                      <span className="wt-mark">
+                        <WorktreeMark
+                          settings={props.settings}
+                          worktree={{ emoji: c.emoji, marker_color: c.markerColor }}
+                        />
+                      </span>
+                      <span className="wt-alias">{c.label}</span>
+                      <Loader size={12} className="wt-creating-spinner" />
+                    </>
+                  ) : (
+                    <Loader size={12} className="wt-creating-spinner" />
+                  )}
+                </div>
+              ))}
+            {!folded &&
+              canDropOn(group) &&
+              group.worktrees.length === 0 &&
+              !(group.addable && creatingIn(props.creating, group.lane).length > 0) && (
               group.addable ? (
                 /* The addable empty lane is the lane's own "＋": clicking the
                    whole placeholder files into the same lane a header "＋" would,

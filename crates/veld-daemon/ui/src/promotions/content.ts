@@ -519,4 +519,19 @@ export const PROMOTIONS: Promotion[] = [
     body: "A day after you trash a worktree, its large gitignored files — dependencies, build output, local data — are deleted. Set the wait or sizes in Settings, General.",
     glyph: "inbox",
   },
+  {
+    // A workflow that changed shape: Create used to hold the dialog open, with a
+    // spinner on the button, for the whole fetch and post-checkout hook. Now it
+    // closes on the click and you stay where you were, so somebody who used to
+    // wait there needs to hear where the new worktree went — the row it drops
+    // into, and the toast when it is ready.
+    //
+    // `panes`: the closest in the closed set to a row in the rail.
+    id: "create-without-waiting",
+    since: "2026-12-10",
+    eyebrow: "Changed",
+    headline: "Keep working while a worktree is made",
+    body: "Create no longer waits for the fetch and setup hook. The dialog drops into its new row; carry on where you are and open it when it says it's ready.",
+    glyph: "panes",
+  },
 ];

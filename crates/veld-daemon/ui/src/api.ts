@@ -308,6 +308,25 @@ export interface CarryOverReport {
   error?: string;
 }
 
+/**
+ * A step of a create the daemon is still working on, in the order it reaches
+ * them (`CreatePhase` in `desktop.rs`). `checking_out` is `git worktree add`, the
+ * project's post-checkout hook included — usually the long one.
+ */
+export type CreatePhase =
+  | "checking"
+  | "fetching"
+  | "checking_out"
+  | "carrying_over"
+  | "outfit"
+  | "finishing";
+
+/** {@link api.createProgress}'s answer. */
+export interface CreateProgress {
+  /** `null` once the create has answered, or before it has started. */
+  phase: CreatePhase | null;
+}
+
 /** {@link api.createWorktree}'s response: the worktree, plus its carry-over. */
 export interface CreatedWorktree extends Worktree {
   carry_over?: CarryOverReport;
@@ -1927,11 +1946,20 @@ export const api = {
      * profile — an empty string is not that, it names a profile.
      */
     outfit?: string;
+    /**
+     * A token of the caller's choosing, so it can ask
+     * `api.createProgress` how far this create has got while the request
+     * is still open. Omit it and nothing is recorded.
+     */
+    progress_key?: string;
   }) =>
     request<CreatedWorktree>("/api/worktrees", {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  /** Where the create sent with `progress_key: key` has got. See {@link CreateProgress}. */
+  createProgress: (key: string) =>
+    request<CreateProgress>(`/api/worktrees/progress/${encodeURIComponent(key)}`),
   /**
    * Partial update — any combination of alias, display_name, emoji, marker_color
    * and lane.

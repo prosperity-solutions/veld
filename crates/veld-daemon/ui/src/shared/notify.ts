@@ -247,3 +247,45 @@ export function notifyTerminal(opts: TerminalNotifyOptions): void {
     autoClose: 8000,
   });
 }
+
+/**
+ * A finished background job, with the one thing worth doing about it on click.
+ *
+ * For a worktree create that ended while the person was elsewhere — "ready,
+ * click to open" or "failed, click to reopen the dialog". The same clickable
+ * shape as [`notifyTerminal`], close button included, and marked as an overlay
+ * like [`notifyError`]: it arrives on no click of its own, so nothing has
+ * suspended the panes and it would otherwise land under a browser pane. Hence
+ * the error budget too, not the terminal toast's eight seconds.
+ */
+export interface ActionNotifyOptions {
+  title: string;
+  message: string;
+  /** What the click does, said on its own line: "Click to open". */
+  hint: string;
+  color: "green" | "red";
+  onClick: () => void;
+}
+
+export function notifyAction(opts: ActionNotifyOptions): void {
+  const id = `veld-action-notify-${Math.random().toString(36).slice(2)}`;
+  notifications.show({
+    id,
+    title: opts.title,
+    message: createElement(
+      "span",
+      { className: "term-notify-body" },
+      opts.message,
+      createElement("span", { className: "term-notify-focus" }, opts.hint),
+    ),
+    color: opts.color,
+    onClick: () => {
+      notifications.hide(id);
+      opts.onClick();
+    },
+    // See `notifyTerminal`: dismissing must not also act.
+    closeButtonProps: { onClick: (event) => event.stopPropagation() },
+    autoClose: ERROR_MS,
+    "data-veld-overlay": true,
+  });
+}

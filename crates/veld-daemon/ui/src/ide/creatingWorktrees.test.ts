@@ -1,0 +1,194 @@
+import { describe, expect, it } from "vitest";
+
+import type { CreatingWorktree } from "./creatingWorktrees";
+import {
+  clearsDraft,
+  createSteps,
+  creatingIn,
+  draftForNewDialog,
+  elapsedLabel,
+  hideCreating,
+  newProgressKey,
+  originPhrase,
+  stepState,
+  stepsShown,
+  takenWhileCreating,
+} from "./creatingWorktrees";
+
+const creating = (over: Partial<CreatingWorktree> = {}): CreatingWorktree => ({
+  key: "c1",
+  repoRoot: "/repo",
+  lane: "",
+  branch: "fix-login",
+  alias: "fix-login",
+  label: "Fix login",
+  emoji: "",
+  markerColor: "",
+  prompt: "",
+  existingIds: new Set<number>(),
+  progressKey: "k1",
+  startedAt: 0,
+  steps: ["checking", "checking_out"],
+  origin: "",
+  agentLabel: null,
+  attachmentNames: [],
+  ...over,
+});
+
+const row = (id: number, branch: string, repoRoot = "/repo") => ({ id, branch, repo_root: repoRoot });
+
+describe("hideCreating", () => {
+  it("holds back the checkout a create is still making", () => {
+    const rows = [row(1, "main"), row(2, "fix-login")];
+    expect(hideCreating(rows, [creating()]).map((w) => w.id)).toEqual([1]);
+  });
+
+  it("never hides a row that was already listed at the click", () => {
+    // A create from an existing local branch that `main` holds: git refuses it,
+    // and `main` must not blink out of the rail while it does.
+    const rows = [row(1, "main")];
+    const c = creating({ branch: "main", existingIds: new Set([1]) });
+    expect(hideCreating(rows, [c])).toEqual(rows);
+  });
+
+  it("only the create's own project", () => {
+    const rows = [row(1, "fix-login", "/other")];
+    expect(hideCreating(rows, [creating()])).toEqual(rows);
+  });
+
+  it("returns the same list when nothing is in flight", () => {
+    const rows = [row(1, "main")];
+    expect(hideCreating(rows, [])).toBe(rows);
+  });
+});
+
+describe("creatingIn", () => {
+  it("lists one section's creates, newest first", () => {
+    const list = [
+      creating({ key: "a", lane: "x" }),
+      creating({ key: "b", lane: "" }),
+      creating({ key: "c", lane: "x" }),
+    ];
+    expect(creatingIn(list, "x").map((c) => c.key)).toEqual(["c", "a"]);
+  });
+});
+
+describe("takenWhileCreating", () => {
+  it("adds the aliases in flight for the same project", () => {
+    const list = [creating({ alias: "a" }), creating({ alias: "b", repoRoot: "/other" })];
+    expect(takenWhileCreating(["main"], list, "/repo")).toEqual(["main", "a"]);
+  });
+});
+
+describe("draftForNewDialog", () => {
+  it("does not offer a prompt that is already on its way", () => {
+    expect(draftForNewDialog("do it", [creating({ prompt: "do it" })], "/repo")).toBe("");
+  });
+
+  it("keeps a draft that is not in flight", () => {
+    expect(draftForNewDialog("other", [creating({ prompt: "do it" })], "/repo")).toBe("other");
+    expect(draftForNewDialog("do it", [creating({ prompt: "do it", repoRoot: "/x" })], "/repo")).toBe(
+      "do it",
+    );
+  });
+});
+
+describe("clearsDraft", () => {
+  it("clears only the prompt the create carried", () => {
+    expect(clearsDraft("do it", "do it")).toBe(true);
+    expect(clearsDraft("a newer draft", "do it")).toBe(false);
+    expect(clearsDraft("", "")).toBe(false);
+  });
+});
+
+describe("createSteps", () => {
+  const origin = { createFromOrigin: true, outfit: false };
+  it("fetches for a new branch cut from origin's default", () => {
+    expect(createSteps({ kind: "new_branch" }, origin)).toEqual([
+      "checking",
+      "fetching",
+      "checking_out",
+    ]);
+  });
+  it("does not fetch for a picked start point, or when cutting from the main checkout", () => {
+    expect(createSteps({ kind: "new_branch", start_point: "refs/heads/dev" }, origin)).not.toContain(
+      "fetching",
+    );
+    expect(
+      createSteps({ kind: "new_branch" }, { createFromOrigin: false, outfit: false }),
+    ).not.toContain("fetching");
+  });
+  it("fetches for a remote branch", () => {
+    expect(
+      createSteps({ kind: "remote_branch", remote_ref: "origin/x" }, origin),
+    ).toContain("fetching");
+  });
+  it("carries over only a spin-off that asked to, and pins only with a profile", () => {
+    expect(
+      createSteps({ kind: "worktree", from_path: "/a", carry_over: true }, { createFromOrigin: true, outfit: true }),
+    ).toEqual(["checking", "checking_out", "carrying_over", "outfit"]);
+    expect(createSteps({ kind: "worktree", from_path: "/a" }, origin)).toEqual([
+      "checking",
+      "checking_out",
+    ]);
+  });
+});
+
+describe("stepsShown / stepState", () => {
+  it("adds a reported step that was not expected, in the daemon's order", () => {
+    expect(stepsShown(["checking", "checking_out"], "fetching")).toEqual([
+      "checking",
+      "fetching",
+      "checking_out",
+    ]);
+  });
+  it("never lists the daemon's bookkeeping step, and shows every step done during it", () => {
+    const shown = stepsShown(["checking", "checking_out"], "finishing");
+    expect(shown).toEqual(["checking", "checking_out"]);
+    expect(shown.map((s) => stepState(s, "finishing"))).toEqual(["done", "done"]);
+  });
+  it("treats the first step as under way before the first report", () => {
+    expect(stepState("checking", null)).toBe("active");
+    expect(stepState("checking_out", null)).toBe("pending");
+  });
+  it("marks earlier steps done and later ones pending", () => {
+    expect(stepState("fetching", "checking_out")).toBe("done");
+    expect(stepState("checking_out", "checking_out")).toBe("active");
+    expect(stepState("outfit", "checking_out")).toBe("pending");
+  });
+});
+
+describe("originPhrase", () => {
+  it("names a picked start point by its short name", () => {
+    expect(
+      originPhrase(
+        { kind: "new_branch", start_point: "refs/remotes/origin/dev" },
+        { createFromOrigin: true },
+      ),
+    ).toBe("from origin/dev");
+  });
+  it("names the spin-off source, and a carry-over", () => {
+    expect(
+      originPhrase(
+        { kind: "worktree", from_path: "/a", carry_over: true },
+        { createFromOrigin: true, spinOffLabel: "Fix login" },
+      ),
+    ).toBe("spun off Fix login, with its changes");
+  });
+});
+
+describe("elapsedLabel", () => {
+  it("reads seconds, then minutes and padded seconds", () => {
+    expect(elapsedLabel(4900)).toBe("4s");
+    expect(elapsedLabel(65_000)).toBe("1m 05s");
+    expect(elapsedLabel(-5)).toBe("0s");
+  });
+});
+
+describe("newProgressKey", () => {
+  it("is fresh each time and fits the daemon's 64-byte limit", () => {
+    const a = newProgressKey();
+    expect(a).not.toBe(newProgressKey());
+    expect(a.length).toBeLessThanOrEqual(64);
+  });
+});

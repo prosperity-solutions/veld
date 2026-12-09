@@ -52,6 +52,9 @@ pub fn routes() -> Router {
         // router's read-only-GET contract.
         .route("/api/repos/branches", get(list_branches))
         .route("/api/worktrees", post(create_worktree))
+        // How far a create still in flight has got, by the `progress_key` its
+        // request carried. A GET that reads one map entry.
+        .route("/api/worktrees/progress/{key}", get(create_progress))
         .route(
             "/api/worktrees/{id}",
             patch(patch_worktree).delete(delete_worktree),
@@ -4724,6 +4727,11 @@ struct CreateWorktreeBody {
     /// route that builds the request decides.
     #[serde(skip)]
     outfit_chosen: bool,
+    /// A token the caller picks so it can ask how far this create has got
+    /// (`GET /api/worktrees/progress/{key}`) while the request is still open.
+    /// Absent: nothing is recorded. See [`CreateProgress`].
+    #[serde(default)]
+    progress_key: Option<String>,
 }
 
 impl CreateWorktreeBody {
@@ -4834,6 +4842,7 @@ fn check_outfit(state: &super::outfit::OutfitState, profile: &str) -> Result<(),
 /// [`create_handoff`] does) must hold a [`HandoffInFlight`] across the call, or the
 /// row shows up ungrouped for the length of the checkout first.
 async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView, ApiError> {
+    let progress = CreateProgress::start(body.progress_key.as_deref());
     validate_branch(&body.branch)?;
     let source = body.create_from();
     // A remote ref is passed to git as a start point, so it gets the same
@@ -5084,6 +5093,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
             // (offline, a repo with no remote). None of them blocks the create,
             // and the create response does not say which one was used.
             let start_point = if db.git_create_from() == GitCreateSource::Origin {
+                progress.set(CreatePhase::Fetching);
                 default_start_point(&repo_root).await
             } else {
                 None
@@ -5139,6 +5149,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
             // Best-effort from here: offline is not a reason to refuse a
             // checkout of the ref that is already on disk.
             if let Some((remote, _)) = remote_ref.split_once('/') {
+                progress.set(CreatePhase::Fetching);
                 let _ = git(&repo_root, &["fetch", remote]).await;
             }
             // `--track` states the intent rather than relying on
@@ -5229,6 +5240,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
     let remembered = db
         .remember_adopted_path(&repo_root, &adopted_path)
         .map_err(write_err)?;
+    progress.set(CreatePhase::CheckingOut);
     let added = match &tool {
         git_cow::CreateTool::Git => {
             let args = spec.git_args();
@@ -5269,6 +5281,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
     let carry_over = match captured {
         None => None,
         Some(work) => {
+            progress.set(CreatePhase::CarryingOver);
             let error = apply_captured(&checkout_path, &work).await.err();
             // Counted from the new checkout rather than from the capture, so
             // the number describes what actually arrived. See
@@ -5285,6 +5298,9 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
     // After the carry-over, so the carried files are what outfit checks before it
     // swaps anything — it refuses to hide uncommitted changes, and says how to
     // proceed, rather than losing them.
+    if body.outfit.is_some() {
+        progress.set(CreatePhase::Outfit);
+    }
     let outfit = match body.outfit.as_deref() {
         None => None,
         Some(profile) => Some(OutfitReport {
@@ -5295,6 +5311,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
         }),
     };
 
+    progress.set(CreatePhase::Finishing);
     let worktrees = sync_repo_worktrees(&db, &repo_root).await?;
     let created = worktrees
         .into_iter()
@@ -5566,6 +5583,7 @@ async fn create_handoff(
         emoji: None,
         marker_color: None,
         outfit_chosen: body.outfit.as_deref().is_some_and(|n| !n.trim().is_empty()),
+        progress_key: None,
         outfit,
     };
     let agent = agent.unwrap_or_default().to_owned();
@@ -6245,6 +6263,107 @@ fn check_handoff_agent(panes: &[PaneView], agent: Option<&str>) -> Result<(), Ap
         )),
         _ => Ok(()),
     }
+}
+
+/// Where a create in flight has got to — what the New worktree dialog's
+/// placeholder shows while the request is still open.
+///
+/// **Coarse on purpose, and in the order `create_checkout` reaches them.** The
+/// phases are the steps that can each take long enough to wonder about: the
+/// fetch, `git worktree add` (which runs the project's post-checkout hook, and
+/// under git-cow may warm a template first — the one that takes minutes), the
+/// carry-over, the outfit pin, and the sync and rename after them. The
+/// validation before the fetch is `Checking`. Nothing finer is reported,
+/// because nothing finer is known: the hook is git's child, not ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CreatePhase {
+    Checking,
+    Fetching,
+    CheckingOut,
+    CarryingOver,
+    Outfit,
+    Finishing,
+}
+
+/// `progress_key` → the phase a create is in. Only creates that sent a key are
+/// here, and only while they run: [`CreateProgress`] removes its entry when it
+/// drops, on success and on every early return alike, and the create runs
+/// detached (`create_worktree`), so a client that went away mid-way cannot leave
+/// one behind.
+static CREATES_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, CreatePhase>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The longest `progress_key` that is recorded. A key is the client's own token
+/// (a random id), not data; anything longer is ignored rather than stored.
+const PROGRESS_KEY_MAX: usize = 64;
+
+/// Records one create's phase under its `progress_key` until dropped.
+///
+/// **A key belongs to the first create that takes it.** A second create sent
+/// under a key already in use records nothing: otherwise the two would
+/// overwrite each other's phase, and whichever finished first would remove the
+/// entry the other was still reporting under.
+struct CreateProgress(Option<String>);
+
+impl CreateProgress {
+    fn start(key: Option<&str>) -> Self {
+        let Some(key) = key.filter(|k| !k.is_empty() && k.len() <= PROGRESS_KEY_MAX) else {
+            return Self(None);
+        };
+        let mut in_flight = CREATES_IN_FLIGHT
+            .lock()
+            .expect("creates in flight poisoned");
+        match in_flight.entry(key.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(_) => Self(None),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(CreatePhase::Checking);
+                Self(Some(key.to_owned()))
+            }
+        }
+    }
+
+    fn set(&self, phase: CreatePhase) {
+        let Some(key) = &self.0 else { return };
+        CREATES_IN_FLIGHT
+            .lock()
+            .expect("creates in flight poisoned")
+            .insert(key.clone(), phase);
+    }
+}
+
+impl Drop for CreateProgress {
+    fn drop(&mut self) {
+        if let Some(key) = &self.0 {
+            CREATES_IN_FLIGHT
+                .lock()
+                .expect("creates in flight poisoned")
+                .remove(key);
+        }
+    }
+}
+
+/// `GET /api/worktrees/progress/{key}`'s answer.
+#[derive(Debug, Serialize)]
+struct CreateProgressView {
+    /// `null` when no create with this key is running: not started yet, or
+    /// already answered — the caller is waiting on the create's own response
+    /// for which.
+    phase: Option<CreatePhase>,
+}
+
+fn create_progress_of(key: &str) -> CreateProgressView {
+    let in_flight = CREATES_IN_FLIGHT
+        .lock()
+        .expect("creates in flight poisoned");
+    CreateProgressView {
+        phase: in_flight.get(key).copied(),
+    }
+}
+
+async fn create_progress(Path(key): Path<String>) -> Json<CreateProgressView> {
+    Json(create_progress_of(&key))
 }
 
 /// Hand-offs being created right now, as `(repo root, branch)`.
@@ -7385,6 +7504,54 @@ mod tests {
                 body["error"]
             );
         }
+    }
+
+    #[test]
+    fn a_create_reports_its_phase_only_while_it_runs() {
+        let key = "test-a-create-reports-its-phase";
+        assert_eq!(create_progress_of(key).phase, None);
+        {
+            let progress = CreateProgress::start(Some(key));
+            assert_eq!(create_progress_of(key).phase, Some(CreatePhase::Checking));
+            progress.set(CreatePhase::CheckingOut);
+            assert_eq!(
+                create_progress_of(key).phase,
+                Some(CreatePhase::CheckingOut)
+            );
+            // The wire spelling the client switches on.
+            assert_eq!(
+                serde_json::to_value(create_progress_of(key)).unwrap()["phase"],
+                "checking_out"
+            );
+        }
+        // Dropped — the early-return path and the success path alike.
+        assert_eq!(create_progress_of(key).phase, None);
+    }
+
+    #[test]
+    fn a_create_without_a_usable_progress_key_records_nothing() {
+        let long = "k".repeat(PROGRESS_KEY_MAX + 1);
+        let _long = CreateProgress::start(Some(&long));
+        let _empty = CreateProgress::start(Some(""));
+        let _none = CreateProgress::start(None);
+        assert_eq!(create_progress_of(&long).phase, None);
+        assert_eq!(create_progress_of("").phase, None);
+    }
+
+    #[test]
+    fn a_progress_key_in_use_is_left_to_its_first_create() {
+        let key = "test-a-progress-key-in-use";
+        let first = CreateProgress::start(Some(key));
+        first.set(CreatePhase::Fetching);
+        {
+            let second = CreateProgress::start(Some(key));
+            second.set(CreatePhase::Outfit);
+            assert_eq!(create_progress_of(key).phase, Some(CreatePhase::Fetching));
+        }
+        // The second one finishing does not take the first one's entry with it.
+        assert_eq!(create_progress_of(key).phase, Some(CreatePhase::Fetching));
+        drop(first);
+        assert_eq!(create_progress_of(key).phase, None);
     }
 
     #[test]
