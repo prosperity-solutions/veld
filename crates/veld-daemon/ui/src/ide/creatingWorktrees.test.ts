@@ -6,6 +6,7 @@ import {
   createSteps,
   creatingIn,
   draftForNewDialog,
+  laterPhase,
   elapsedLabel,
   hideCreating,
   newProgressKey,
@@ -83,6 +84,11 @@ describe("takenWhileCreating", () => {
 describe("draftForNewDialog", () => {
   it("does not offer a prompt that is already on its way", () => {
     expect(draftForNewDialog("do it", [creating({ prompt: "do it" })], "/repo")).toBe("");
+  });
+
+  it("does not offer a prompt whose worktree is made and whose agent waits to be opened", () => {
+    const waiting = new Map([[7, { repoRoot: "/repo", prompt: "do it" }]]);
+    expect(draftForNewDialog("do it", waiting.values(), "/repo")).toBe("");
   });
 
   it("keeps a draft that is not in flight", () => {
@@ -190,5 +196,13 @@ describe("newProgressKey", () => {
     const a = newProgressKey();
     expect(a).not.toBe(newProgressKey());
     expect(a.length).toBeLessThanOrEqual(64);
+  });
+});
+
+describe("laterPhase", () => {
+  it("keeps the furthest step when an older answer arrives late", () => {
+    expect(laterPhase(null, "fetching")).toBe("fetching");
+    expect(laterPhase("checking_out", "fetching")).toBe("checking_out");
+    expect(laterPhase("fetching", "outfit")).toBe("outfit");
   });
 });

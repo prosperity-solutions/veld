@@ -257,6 +257,11 @@ export function notifyTerminal(opts: TerminalNotifyOptions): void {
  * like [`notifyError`]: it arrives on no click of its own, so nothing has
  * suspended the panes and it would otherwise land under a browser pane. Hence
  * the error budget too, not the terminal toast's eight seconds.
+ *
+ * **A `slot` keeps it to one on screen**, as [`notifyRedirect`] does and for
+ * its reason: every marked toast holds the browser panes on a still, so a run
+ * of creates finishing one after another would otherwise hold them for each
+ * toast in turn. The newest replaces the one in its slot.
  */
 export interface ActionNotifyOptions {
   title: string;
@@ -265,10 +270,13 @@ export interface ActionNotifyOptions {
   hint: string;
   color: "green" | "red";
   onClick: () => void;
+  /** Shared by every toast of a kind that should replace, not stack. */
+  slot?: string;
 }
 
 export function notifyAction(opts: ActionNotifyOptions): void {
-  const id = `veld-action-notify-${Math.random().toString(36).slice(2)}`;
+  const id = opts.slot ?? `veld-action-notify-${Math.random().toString(36).slice(2)}`;
+  if (opts.slot) notifications.hide(id);
   notifications.show({
     id,
     title: opts.title,

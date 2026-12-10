@@ -61,7 +61,10 @@ function reducedMotion(): boolean {
  */
 export function takeOff(key: string): void {
   if (typeof document === "undefined") return;
-  const modal = document.querySelector<HTMLElement>(".mantine-Modal-content");
+  // The last one: modals portal in the order they opened, so with one stacked
+  // over another the dialog being sent is the topmost.
+  const all = document.querySelectorAll<HTMLElement>(".mantine-Modal-content");
+  const modal = all[all.length - 1];
   if (!modal || typeof modal.animate !== "function") return;
   const from = modal.getBoundingClientRect();
   if (from.width === 0 || from.height === 0) return;

@@ -16,6 +16,7 @@ import { api, type CreatePhase } from "../api";
 import {
   type CreatingWorktree,
   elapsedLabel,
+  laterPhase,
   STEP_LABEL,
   stepState,
   stepsShown,
@@ -42,7 +43,8 @@ export function CreatingView(props: {
     const poll = async () => {
       try {
         const p = await api.createProgress(entry.progressKey);
-        if (live && p.phase !== null) setPhase(p.phase);
+        const reported = p.phase;
+        if (live && reported !== null) setPhase((cur) => laterPhase(cur, reported));
       } catch {
         // The next tick asks again; the step list stays where it was.
       }

@@ -932,6 +932,14 @@ function ModeSwitch(props: {
   );
 }
 
+/**
+ * How long a failed create's dialog waits after the last dialog closed before
+ * it reopens (see the effect that drains `reopenQueue`). Longer than Mantine's
+ * Modal exit transition (200ms by default, and no dialog here sets its own),
+ * so the closing dialog has unmounted first. Raise it with any longer exit.
+ */
+const REOPEN_AFTER_CLOSE_MS = 250;
+
 export function App() {
   // Three-state preference: auto (follow OS) → light → dark. Stored values
   // from the two-state era ("dark"/"light") remain valid.
@@ -1497,7 +1505,8 @@ function AppInner(props: {
    * The project's worktrees **less the ones still being made** (`hideCreating`).
    * Filtered here rather than in the rail so that nothing in the window can
    * reach a checkout whose hook or outfit has not run: the rail, ⌘K and the
-   * keyboard's up/down all read this list. Each in-flight create has its own
+   * keyboard's up/down all read this list, and ⌘K filters the other projects'
+   * lists the same way. Each in-flight create has its own
    * row and view instead.
    */
   const worktrees = useMemo(
@@ -3592,6 +3601,8 @@ function AppInner(props: {
   // ---- creates in flight --------------------------------------------------
   // (`creating` itself is declared beside `worktrees`, which it filters.)
   const creatingSeq = useRef(0);
+  /** The tail of the creates placing themselves in turn — see `runCreate`. */
+  const placeChain = useRef<Promise<void>>(Promise.resolve());
   /**
    * Refused creates whose dialog has yet to come back, oldest first. One
    * reopens as soon as its project is on screen with no dialog open — at once,
@@ -3875,10 +3886,9 @@ function AppInner(props: {
     // last (`WT_ORDER`), so a new checkout used to appear at the bottom of
     // a long lane — furthest from the "＋" that was just clicked, and
     // furthest from the row the user is about to work in. The order is
-    // computed from the list *plus* the created row rather than after a
-    // refresh, because `worktrees` here is this render's list and would
-    // still be the pre-create one. Read through `reposRef` and for the
-    // create's own project: by now the window may be showing another.
+    // computed from the list *plus* the created row, read fresh from the
+    // daemon for the create's own project: by now the window may be showing
+    // another, and this render's `worktrees` may predate the create.
     //
     // Only the rows that were **already hand-placed**, plus this one.
     // `moveWorktree` returns the whole repo's order, and writing that
@@ -3888,30 +3898,48 @@ function AppInner(props: {
     // placed stays alphabetical. `reorder_worktrees` clears the
     // positions it is not given, so the omitted rows stay unplaced,
     // which is exactly the state they should keep.
-    const target = reposRef.current.find((r) => r.root === entry.repoRoot);
-    const siblings = (target?.worktrees ?? []).filter((w) => w.id !== created.id);
-    const placed = new Set(
-      siblings.filter((w) => w.sort_position !== null).map((w) => w.path),
-    );
-    const order = moveWorktree(
-      railGroups([...siblings, created], asLaneRows(target?.lanes ?? [])),
-      created.path,
-      entry.lane,
-      0,
-    );
-    if (order) {
-      try {
-        await api.reorderWorktrees(
-          entry.repoRoot,
-          order.order.filter((p) => p === created.path || placed.has(p)),
-        );
-      } catch (e) {
-        // The worktree exists and is usable; only its position is wrong.
-        // Reported, and the create still counts as made.
-        notifyError("Could not place the new worktree", e);
+    //
+    // **One create places itself at a time.** `reorder_worktrees` clears the
+    // position of every row it is not given, so two creates finishing
+    // together would each write an order without the other and the loser
+    // would drop to the alphabetical tail; in turn, each reads the order the
+    // previous one left.
+    const place = async () => {
+      // Read fresh, not through `reposRef`: a sibling create placed a
+      // moment ago may not have reached this window's list yet, and a row
+      // missing from `order` would lose the position it was just given.
+      const listed = await api.repos().then(
+        (l) => l.repos,
+        () => reposRef.current,
+      );
+      const target = listed.find((r) => r.root === entry.repoRoot);
+      const siblings = (target?.worktrees ?? []).filter((w) => w.id !== created.id);
+      const placed = new Set(
+        siblings.filter((w) => w.sort_position !== null).map((w) => w.path),
+      );
+      const order = moveWorktree(
+        railGroups([...siblings, created], asLaneRows(target?.lanes ?? [])),
+        created.path,
+        entry.lane,
+        0,
+      );
+      if (order) {
+        try {
+          await api.reorderWorktrees(
+            entry.repoRoot,
+            order.order.filter((p) => p === created.path || placed.has(p)),
+          );
+        } catch (e) {
+          // The worktree exists and is usable; only its position is wrong.
+          // Reported, and the create still counts as made.
+          notifyError("Could not place the new worktree", e);
+        }
       }
-    }
-    await refresh();
+      await refresh();
+    };
+    const turn = placeChain.current.then(place, place);
+    placeChain.current = turn.catch(() => {});
+    await turn;
     drop();
     // The prompt's draft is not cleared here: the agent it is for starts only
     // when the worktree is first shown, which may be after a reload — see
@@ -3926,6 +3954,8 @@ function AppInner(props: {
     const row = created;
     notifyAction({
       color: "green",
+      // One at a time: the rows say which others are ready.
+      slot: "veld-create-ready",
       title: `${worktreeLabel(created)} is ready`,
       message: pendingAgentRef.current.has(created.id)
         ? "Its agent starts with your prompt when you open it."
@@ -3951,21 +3981,28 @@ function AppInner(props: {
   // finished bubbling, so the window's own Esc handler then found the reopened
   // dialog open and closed it again — seen on the dev stack, as a dialog that
   // never came back. Waiting out the closing dialog's exit transition also lets
-  // a dialog of the same kind mount afresh, on its restored fields.
+  // a dialog of the same kind mount afresh, on its restored fields — which is
+  // why `REOPEN_AFTER_CLOSE_MS` must stay longer than the modal's exit.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `reopenTick` is the "look again" signal, read through the queue it counts
+  //
+  // What's new and the start-config modal are not `dialog`s but are in the
+  // way all the same, so they hold the queue too; the timer's own check looks
+  // for any modal at all, whatever state opened it.
+  const otherModalUp = promotions.open !== null || startConfigOpen;
   useEffect(() => {
-    if (dialog.kind !== DIALOG_NONE) return;
+    if (dialog.kind !== DIALOG_NONE || otherModalUp) return;
     if (!reopenQueue.current.some((r) => r.repoRoot === activeRepoRoot)) return;
     const timer = window.setTimeout(() => {
       // Something opened in the meantime: this effect runs again once it closes.
       if (dialogRef.current.kind !== DIALOG_NONE) return;
+      if (document.querySelector(".mantine-Modal-content")) return;
       const i = reopenQueue.current.findIndex((r) => r.repoRoot === activeRepoRoot);
       if (i < 0) return;
       const [next] = reopenQueue.current.splice(i, 1);
       next.reopen();
-    }, 250);
+    }, REOPEN_AFTER_CLOSE_MS);
     return () => window.clearTimeout(timer);
-  }, [dialog.kind, activeRepoRoot, reopenTick]);
+  }, [dialog.kind, otherModalUp, activeRepoRoot, reopenTick]);
   // Key routing with a terminal on screen, since it is not what it looks like:
   // xterm binds keydown on its own textarea and calls preventDefault +
   // stopPropagation for every key it consumes, so for a focused terminal this
@@ -7149,7 +7186,8 @@ function AppInner(props: {
         alt: [r.root],
         run: () => switchToProject(r.root),
       });
-      for (const w of r.worktrees) {
+      // Less its checkouts still being made, as `worktrees` is for this one.
+      for (const w of hideCreating(r.worktrees, creating)) {
         if (w.trashed_at) {
           const t = trashItem(w, `${r.name} · ${worktreeLabel(w)}`, [w.branch, w.alias, r.name]);
           if (t) items.push(t);
@@ -8691,11 +8729,12 @@ function AppInner(props: {
           // Also per project and also this client's own storage — see
           // `ide/promptDraft.ts`. Read here rather than in an effect because the
           // dialog seeds its field from it once, at mount.
-          // The draft outlives the click until its create succeeds, so it is
-          // offered again only if it is not a prompt already on its way.
+          // The draft outlives the click until its agent is handed it, so it
+          // is offered again only if it is not a prompt already on its way:
+          // still being created, or made and its agent waiting to be opened.
           promptDraft={draftForNewDialog(
             recallPromptDraft(window.localStorage, repo.root),
-            creating,
+            [...creating, ...pendingAgentRef.current.values()],
             repo.root,
           )}
           onPromptDraft={(text) =>

@@ -118,24 +118,29 @@ export function takenWhileCreating(
 /**
  * The prompt draft a newly opened dialog starts from.
  *
- * The draft is cleared when a create that carried it **succeeds**, not when it
- * is submitted: a window that reloads mid-create must still find the prompt the
- * dialog was closed on. The cost of that is this function. Between the click
- * and the answer, the stored draft is the prompt already on its way, and a
- * second dialog opening on it would offer to send the same paragraph twice —
- * so a draft that is exactly an in-flight create's prompt reads as empty.
+ * The draft is cleared when the agent it was for is **handed it**, not when
+ * Create is clicked: a window that reloads mid-create must still find the
+ * prompt the dialog was closed on. The cost of that is this function. Between
+ * the click and that hand-off — the create still running, or finished and its
+ * agent waiting for the person to open the checkout — the stored draft is a
+ * prompt already on its way, and a second dialog opening on it would offer to
+ * send the same paragraph twice. So a draft that is exactly such a prompt reads
+ * as empty. `onItsWay` is the in-flight creates plus the agents still waiting.
  */
 export function draftForNewDialog(
   stored: string,
-  creating: readonly CreatingWorktree[],
+  onItsWay: Iterable<{ repoRoot: string; prompt: string }>,
   repoRoot: string,
 ): string {
   if (stored.trim() === "") return stored;
-  return creating.some((c) => c.repoRoot === repoRoot && c.prompt === stored) ? "" : stored;
+  for (const c of onItsWay) {
+    if (c.repoRoot === repoRoot && c.prompt === stored) return "";
+  }
+  return stored;
 }
 
 /**
- * Whether a create that just succeeded should clear the stored draft.
+ * Whether handing an agent its prompt should clear the stored draft.
  *
  * Only when the draft is still the prompt it carried. A second dialog opened
  * while this create ran may have written a new one, and that one is unspent.
@@ -182,15 +187,23 @@ export function createSteps(
   ];
 }
 
-/** Every phase, in the order the daemon reaches them. */
-const PHASE_ORDER: readonly CreatePhase[] = [
-  "checking",
-  "fetching",
-  "checking_out",
-  "carrying_over",
-  "outfit",
-  "finishing",
-];
+/**
+ * Each phase's place in the order the daemon reaches them. A `Record`, so a
+ * phase added to `CreatePhase` (api.ts, mirroring `desktop.rs`) fails to
+ * typecheck until it is given its place here; a list would accept it and then
+ * read every step as done or none as active.
+ */
+const PHASE_RANK: Record<CreatePhase, number> = {
+  checking: 0,
+  fetching: 1,
+  checking_out: 2,
+  carrying_over: 3,
+  outfit: 4,
+  finishing: 5,
+};
+const PHASE_ORDER = (Object.keys(PHASE_RANK) as CreatePhase[]).sort(
+  (a, b) => PHASE_RANK[a] - PHASE_RANK[b],
+);
 
 /**
  * The steps to list: the expected ones plus the one the daemon reports, if it
@@ -213,9 +226,18 @@ export function stepState(
   step: CreatePhase,
   reported: CreatePhase | null,
 ): "done" | "active" | "pending" {
-  const at = PHASE_ORDER.indexOf(reported ?? "checking");
-  const i = PHASE_ORDER.indexOf(step);
+  const at = PHASE_RANK[reported ?? "checking"];
+  const i = PHASE_RANK[step];
   return i < at ? "done" : i === at ? "active" : "pending";
+}
+
+/**
+ * The further on of two reports. Polls are not answered in order — one sent
+ * while an earlier one is still out can come back first — so the view keeps
+ * the furthest step it has heard of rather than the last answer.
+ */
+export function laterPhase(cur: CreatePhase | null, next: CreatePhase): CreatePhase {
+  return cur !== null && PHASE_RANK[cur] > PHASE_RANK[next] ? cur : next;
 }
 
 /** What each step is called on screen. */
