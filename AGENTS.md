@@ -130,6 +130,14 @@ and GitHub tree). Claude Code ignores the field, so `/ship` still loads here.
 Verify with `npx skills add . --list` from the repo root: only the `skills/`
 entries may appear.
 
+**Claude Code ships a built-in `/ship` of its own, and it wins a name clash.**
+With it on, the repo's skill does not load at all — Claude Code prints
+`Not loaded: your /ship` at startup. `.claude/settings.json` therefore sets
+`"skillOverrides": { "ship-local": "off" }`, which turns off only the built-in
+`/ship` (not `/steward`) for everyone who opens this repo. Do not remove it, and
+do not rename the repo skill to dodge the clash instead: `/ship` is the name
+`CLAUDE.md`, the hooks and the CI gate's messages all point people to.
+
 ## PR Workflow
 
 Follow this workflow for every feature or fix:
