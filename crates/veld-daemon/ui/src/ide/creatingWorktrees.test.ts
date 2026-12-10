@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import type { CreatingWorktree } from "./creatingWorktrees";
 import {
+  agentStartMessage,
+  launchClearsDraft,
   clearsDraft,
   createSteps,
   creatingIn,
@@ -212,5 +214,75 @@ describe("laterPhase", () => {
     expect(laterPhase(null, "fetching")).toBe("fetching");
     expect(laterPhase("checking_out", "fetching")).toBe("checking_out");
     expect(laterPhase("fetching", "outfit")).toBe("outfit");
+  });
+});
+
+describe("agentStartMessage", () => {
+  const file = (name: string) => new File(["x"], name);
+  const io = (fail = false) => {
+    const calls: string[] = [];
+    return {
+      calls,
+      reserve: async (id: string) => {
+        calls.push(`reserve ${id}`);
+      },
+      upload: async (id: string, _f: Blob, name: string) => {
+        calls.push(`upload ${id} ${name}`);
+        if (fail) throw new Error("disk full");
+        return `/tmp/pastes/${name}`;
+      },
+    };
+  };
+
+  it("uploads the files without a path, against the session, and mentions every path", async () => {
+    const up = io();
+    const text = await agentStartMessage(
+      "fix it",
+      [
+        { file: file("shot.png"), path: null },
+        { file: file("known.txt"), path: "/home/me/known.txt" },
+      ],
+      "s1",
+      up,
+    );
+    expect(up.calls).toEqual(["reserve s1", "upload s1 shot.png"]);
+    expect(text).toBe('fix it\n\n@"/tmp/pastes/shot.png" @"/home/me/known.txt"');
+  });
+
+  it("reserves nothing when every file already has a path", async () => {
+    const up = io();
+    expect(await agentStartMessage("go", [{ file: file("a"), path: "/a" }], "s", up)).toBe('go\n\n@"/a"');
+    expect(up.calls).toEqual([]);
+  });
+
+  it("leaves the start to the window when a file will not go up", async () => {
+    expect(await agentStartMessage("go", [{ file: file("a.png"), path: null }], "s", io(true))).toBeNull();
+  });
+
+  it("leaves it to the window for a path no message can carry, or no prompt", async () => {
+    expect(await agentStartMessage("go", [{ file: file("a"), path: "/a\nb" }], "s", io())).toBeNull();
+    expect(await agentStartMessage("  ", [], "s", io())).toBeNull();
+  });
+});
+
+describe("launchClearsDraft", () => {
+  it("matches the draft against the text before the files' mentions", () => {
+    const sent = 'fix it\n\n@"/tmp/pastes/shot.png" @"/home/me/known.txt"';
+    expect(launchClearsDraft("fix it\n", sent)).toBe(true);
+    expect(launchClearsDraft("something newer", sent)).toBe(false);
+  });
+
+  it("matches a message with no files as it is", () => {
+    expect(launchClearsDraft("  fix it ", "fix it")).toBe(true);
+  });
+
+  it("keeps a blank line the person typed, when no mention follows it", () => {
+    const sent = "first part\n\nsecond part";
+    expect(launchClearsDraft("first part", sent)).toBe(false);
+    expect(launchClearsDraft(sent, sent)).toBe(true);
+  });
+
+  it("never clears an empty draft", () => {
+    expect(launchClearsDraft("", '@"/tmp/pastes/shot.png"')).toBe(false);
   });
 });

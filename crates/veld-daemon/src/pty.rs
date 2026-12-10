@@ -2627,7 +2627,7 @@ async fn prepare_ticket(body: TicketRequest) -> Result<Prepared, ApiError> {
         None
     });
     let agent_handoff = match handoff_step(
-        recorded.as_ref().map(|(session, _, _)| session.as_str()),
+        recorded.as_ref().map(|h| h.session_id.as_str()),
         &body.session_id,
         resumed,
         pane.is_some() && body.mode == Some(PaneMode::Fresh),

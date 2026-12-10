@@ -52,6 +52,7 @@ import { recallPromptDraft, rememberPromptDraft } from "./ide/promptDraft";
 import { CreatingView } from "./components/CreatingView";
 import { land, takeOff } from "./ide/flight";
 import {
+  agentStartMessage,
   clearsDraft,
   createSteps,
   creatingIn,
@@ -60,6 +61,7 @@ import {
   newProgressKey,
   originPhrase,
   takenWhileCreating,
+  launchClearsDraft,
   type CreatingWorktree,
 } from "./ide/creatingWorktrees";
 import {
@@ -1062,6 +1064,8 @@ type DialogState =
       repoRoot: string;
       prompt: string;
       substitutedFor?: string;
+      /** See `HandoffReviewDialog`'s `fromDialog`. */
+      fromDialog?: boolean;
     }
   | { kind: "marker"; worktree: Worktree }
   /** `worktree` set means "create it, then move this one into it". */
@@ -3718,7 +3722,8 @@ function AppInner(props: {
     let created: CreatedWorktree;
     // **Split before the spread.** `agent` and `prompt` are instructions
     // to *this client* about what to open once the checkout exists; the
-    // daemon has no field for either. Spreading `body` whole posted them
+    // daemon has no field for either (its `agent_start`, below, is built
+    // from them on purpose). Spreading `body` whole posted them
     // to `/api/worktrees` anyway — TypeScript exempts spread properties
     // from its excess-property check, so nothing complained, and serde
     // dropped them silently because `CreateWorktreeBody` does not
@@ -3729,12 +3734,29 @@ function AppInner(props: {
     // `attachments` likewise: they are `File`s for the pane to paste,
     // and a `File` spread into a JSON body serialises as `{}`.
     const { agent, prompt, attachments, ...create } = body;
+    // **The daemon starts the agent**, the moment the checkout exists: the
+    // person stays where they were, and a window starts one only when it shows
+    // the worktree, so a prompt left to it would sit unread until the row was
+    // clicked. Its files go up first, against the session it will start,
+    // because their paths are part of the message. `null` — nothing to start,
+    // or a file that would not go up — leaves the start to the window, below.
+    const startId = newTabId();
+    const startMessage =
+      agent !== undefined && prompt !== undefined
+        ? await agentStartMessage(prompt, attachments ?? [], startId, {
+            reserve: api.ptyReserveUploads,
+            upload: api.ptyPasteFile,
+          })
+        : null;
     try {
       created = await api.createWorktree({
         repo_root: entry.repoRoot,
         lane: entry.lane,
         ...create,
         progress_key: entry.progressKey,
+        ...(agent !== undefined && startMessage !== null
+          ? { agent_start: { pane: agent, session_id: startId, prompt: startMessage } }
+          : {}),
       });
     } catch (e) {
       // A create can fail *after* `git worktree add` has succeeded — the
@@ -3779,7 +3801,18 @@ function AppInner(props: {
     // SQLite has handed on (`worktrees.id` is a reusable rowid): it is not
     // this one's, whatever this create asks for.
     pendingAgentRef.current.delete(created.id);
-    if (agent !== undefined && prompt !== undefined) {
+    // The daemon took the start on: the row carries the agent it is starting,
+    // and showing the worktree attaches to it (`startedHandoffTab`) rather than
+    // starting another. Its prompt is spent, so its draft goes now.
+    const daemonStarted =
+      startMessage !== null &&
+      created.handoff?.started === true &&
+      created.handoff.session_id === startId;
+    if (daemonStarted && prompt !== undefined) {
+      if (clearsDraft(recallPromptDraft(window.localStorage, entry.repoRoot), prompt)) {
+        rememberPromptDraft(window.localStorage, entry.repoRoot, "");
+      }
+    } else if (agent !== undefined && prompt !== undefined) {
       const spec = created.ide.panes.find((p) => p.id === agent);
       if (created.outfit?.error || created.git_cow?.post_checkout_error) {
         // Not started, and the draft is kept (see the outfit and hook
@@ -3947,9 +3980,10 @@ function AppInner(props: {
     placeChain.current = turn.catch(() => {});
     await turn;
     drop();
-    // The prompt's draft is not cleared here: the agent it is for starts only
-    // when the worktree is first shown, which may be after a reload — see
-    // `pendingAgentRef`, whose consumer clears it.
+    // A prompt left to the window keeps its draft until then: its agent starts
+    // only when the worktree is first shown, which may be after a reload — see
+    // `pendingAgentRef`, whose consumer clears it. One the daemon started was
+    // cleared above.
     if (watching()) {
       // Batched with `drop` above: the "being created" view hands over to
       // the worktree it became in one frame, with no blank one between.
@@ -3963,9 +3997,11 @@ function AppInner(props: {
       // One at a time: the rows say which others are ready.
       slot: "veld-create-ready",
       title: `${worktreeLabel(created)} is ready`,
-      message: pendingAgentRef.current.has(created.id)
-        ? "Its agent starts with your prompt when you open it."
-        : "The new worktree is in the rail.",
+      message: daemonStarted
+        ? "Its agent is starting on your prompt."
+        : pendingAgentRef.current.has(created.id)
+          ? "Its agent starts with your prompt when you open it."
+          : "The new worktree is in the rail.",
       hint: "Click to open",
       onClick: () => {
         const listed = allWorktreesRef.current.find((w) => w.id === row.id);
@@ -4645,6 +4681,7 @@ function AppInner(props: {
         let startedPane = "";
         let relaunch = false;
         let starting = false;
+        let fromDialog = false;
         try {
           const read = await api.worktreeHandoff(id);
           if (read.starting) {
@@ -4654,6 +4691,7 @@ function AppInner(props: {
             started = read.started === true;
             startedPane = read.pane;
             relaunch = read.relaunch === true;
+            fromDialog = read.from_dialog === true;
           }
         } catch {
           // Gone (another window started it a moment ago) or unreachable; either
@@ -4687,6 +4725,16 @@ function AppInner(props: {
         if (prompt !== null && startedSpec) {
           agentTab = startedHandoffTab(startedSpec, handed.handoff.session_id);
           noteExpectedResumes([agentTab.id]);
+          // The dialog's own prompt, started by the daemon: `runCreate` clears
+          // its draft when the create answers, but a window reloaded while the
+          // create ran never saw that answer. The row carries the message as
+          // sent — the text, then the files' mentions.
+          if (fromDialog) {
+            const draft = recallPromptDraft(window.localStorage, handed.repo_root);
+            if (launchClearsDraft(draft, prompt)) {
+              rememberPromptDraft(window.localStorage, handed.repo_root, "");
+            }
+          }
         } else if (prompt !== null && resolved === null) {
           // Given up on only when the checkout declares no agent pane at all —
           // then nothing could ever start it, and keeping it would repeat this
@@ -4725,7 +4773,12 @@ function AppInner(props: {
           // Against `resolved`, not `spec`: an approved tab naming another agent
           // was picked from the review's menu, not substituted for a missing one.
           const substituted = wanted !== "" && resolved.id !== wanted && spec === resolved;
-          if (!approved && worktreeReviewHandoffs(settingsRef.current ?? {})) {
+          // The dialog's own prompt is the person's, approved when they pressed
+          // Create: it starts without the review an agent's task gets — unless
+          // it already ran here once and that agent is gone, when re-sending it
+          // unasked could repeat work.
+          const review = fromDialog ? relaunch : worktreeReviewHandoffs(settingsRef.current ?? {});
+          if (!approved && review) {
             // Held for review instead of started. Never over another dialog:
             // the next open of this worktree asks again.
             const review: DialogState = {
@@ -4738,6 +4791,7 @@ function AppInner(props: {
               repoRoot: handed.repo_root,
               prompt,
               substitutedFor: substituted ? wanted : undefined,
+              fromDialog,
             };
             setDialog((d) => (d.kind === DIALOG_NONE ? review : d));
           } else {
@@ -8907,6 +8961,7 @@ function AppInner(props: {
           agent={dialog.spec.label}
           others={dialog.others}
           substitutedFor={dialog.substitutedFor}
+          fromDialog={dialog.fromDialog}
           prompt={dialog.prompt}
           onClose={closeDialog}
           onStart={(prompt, always, other) => {
@@ -10282,6 +10337,9 @@ function handoffNote(w: Worktree, review: boolean): string {
     ? w.ide.panes.find((p) => p.id === w.handoff?.pane && paneTakesPrompt(p))?.label
     : undefined;
   const agent = named ?? "your usual agent";
+  // The dialog's own prompt, whose daemon start did not take: opened, it just
+  // starts (the review is for agents' tasks).
+  if (w.handoff?.from_dialog) return `waiting for you: opening it starts ${agent} on your prompt`;
   return review
     ? `waiting for you: opening it shows the task an agent handed off, to start ${agent} on`
     : `waiting for you: opening it starts ${agent} on the task an agent handed off`;

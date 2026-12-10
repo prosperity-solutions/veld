@@ -3240,6 +3240,9 @@ export function HandoffReviewDialog(props: {
   others?: readonly { id: string; label: string }[];
   /** Set when the hand-off asked for a pane this checkout cannot start. */
   substitutedFor?: string;
+  /** The person's own prompt from the New worktree dialog, whose agent stopped
+   *  before anyone opened it — not a task an agent handed off. */
+  fromDialog?: boolean;
   prompt: string;
   /** `other` is the id of a pane picked from Start's menu, unset for Start itself. */
   onStart: (prompt: string, always: boolean, other?: string) => void;
@@ -3255,8 +3258,9 @@ export function HandoffReviewDialog(props: {
     <Modal title={`Start ${props.agent} in ${props.worktree}?`} onClose={props.onClose} size="lg">
       <Stack gap="sm">
         <Text size="sm" c="dimmed">
-          An agent handed this worktree to you with the prompt below. Starting sends it
-          as written here — edit it first if it is not quite right.
+          {props.fromDialog
+            ? "You created this worktree with the prompt below, and its agent stopped before you opened it. Starting sends the prompt again — edit it first if it is not quite right."
+            : "An agent handed this worktree to you with the prompt below. Starting sends it as written here — edit it first if it is not quite right."}
         </Text>
         {props.substitutedFor !== undefined && (
           <Alert color="yellow" variant="light" p="xs">
@@ -3275,12 +3279,14 @@ export function HandoffReviewDialog(props: {
           aria-label="Prompt"
           data-autofocus
         />
-        <Checkbox
-          checked={always}
-          onChange={(e) => setAlways(e.currentTarget.checked)}
-          label="Start prompts from agents without asking"
-          description="Turns this review off for every later hand-off. You can turn it back on in Settings › Git."
-        />
+        {!props.fromDialog && (
+          <Checkbox
+            checked={always}
+            onChange={(e) => setAlways(e.currentTarget.checked)}
+            label="Start prompts from agents without asking"
+            description="Turns this review off for every later hand-off. You can turn it back on in Settings › Git."
+          />
+        )}
         <Group justify="space-between">
           <Group gap="xs">
             {/* The two halves join only as direct children of the group — its

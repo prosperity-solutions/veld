@@ -2823,6 +2823,10 @@ struct HandoffView {
     /// is `GET …/handoff`'s answer (`started` there means running; `409 starting`
     /// while launching). In `POST /api/handoffs`' own answer, it is launching.
     started: bool,
+    /// The New worktree dialog's own prompt, not an agent's hand-off
+    /// ([`veld_core::db::Handoff::from_dialog`]): the rail words it as the
+    /// person's, and the window starts it without the hand-off review.
+    from_dialog: bool,
 }
 
 #[derive(Serialize)]
@@ -3307,7 +3311,7 @@ fn worktree_view_with(
     db: &Db,
     wt: WorktreeRecord,
     declared: &mut DeclaredConfigs,
-    handoffs: Option<&std::collections::HashMap<i64, (String, String, bool)>>,
+    handoffs: Option<&std::collections::HashMap<i64, veld_core::db::HandoffSession>>,
 ) -> WorktreeView {
     let config_path = veld_core::config::root_config_in(FsPath::new(&wt.path));
     let has_veld_config = config_path.is_some();
@@ -3485,10 +3489,11 @@ fn worktree_view_with(
         Some(all) => all.get(&wt.id).cloned(),
         None => db.handoff_session(wt.id).ok().flatten(),
     }
-    .map(|(session_id, pane, started)| HandoffView {
-        session_id,
-        pane,
-        started,
+    .map(|h| HandoffView {
+        session_id: h.session_id,
+        pane: h.pane,
+        started: h.taken,
+        from_dialog: h.from_dialog,
     });
     // Read before `wt` is moved into the view below, the same reason `deleting` is.
     let git = git_signals_for(wt.id, &wt.path);
@@ -4733,6 +4738,26 @@ struct CreateWorktreeBody {
     /// create still running: nothing is recorded. See [`CreateProgress`].
     #[serde(default)]
     progress_key: Option<String>,
+    /// The New worktree dialog's agent, for the daemon to start the moment the
+    /// checkout exists — see [`start_dialog_agent`]. Every other caller leaves it
+    /// out, and [`create_worktree`] takes it off before the checkout is made.
+    #[serde(default)]
+    agent_start: Option<DialogAgentStart>,
+}
+
+/// The agent the New worktree dialog asked for, with the first message it is to
+/// start on.
+#[derive(Deserialize)]
+struct DialogAgentStart {
+    /// The agent pane, by its id in the project's `veld.json`.
+    pane: String,
+    /// The session to start it under, chosen by the window: its attachments were
+    /// uploaded against it (`POST /api/pty/sessions/{id}/reserve`) before the
+    /// create, and the window's tab attaches to it afterwards.
+    session_id: String,
+    /// The prompt, with the uploaded files' paths already mentioned in it
+    /// (`launchPrompt` in the UI).
+    prompt: String,
 }
 
 impl CreateWorktreeBody {
@@ -4757,8 +4782,16 @@ impl CreateWorktreeBody {
 }
 
 async fn create_worktree(
+    headers: axum::http::HeaderMap,
     Json(mut body): Json<CreateWorktreeBody>,
 ) -> Result<Json<CreatedWorktreeView>, ApiError> {
+    // **A create that starts an agent is a launch**, so it gets the launch routes'
+    // DNS-rebinding guard (`create_handoff`): a rebound page is same-origin and
+    // sends `X-Veld-Request` like any other, and `Host` is what names it. A plain
+    // create only makes a checkout, and keeps the rules it had.
+    if body.agent_start.is_some() {
+        super::file_pane::require_local_host(&headers)?;
+    }
     // The dialog sends a profile only when the picker holds one the person could
     // see and change — a preselected default they kept included (`outfit::apply`).
     body.outfit_chosen = body.outfit.is_some();
@@ -4783,17 +4816,149 @@ async fn create_worktree(
     // leave a checkout silently wearing the clone's profile instead, and a
     // git-cow create can take minutes (it warms its template from the main
     // checkout) before its `.next` cleanup, its hook, and the rail's name, marker
-    // and lane.
-    tokio::spawn(create_checkout(body))
-        .await
-        .map_err(|e| {
-            warn!("create worktree task failed: {e}");
-            err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the create failed partway ({e}) — check the rail before retrying"),
-            )
-        })?
-        .map(Json)
+    // and lane. The agent's start is in the same task, for the same reason: a
+    // reload must not leave the checkout made and its agent never started.
+    let agent = body.agent_start.take();
+    tokio::spawn(async move {
+        let mut created = create_checkout(body).await?;
+        if let Some(agent) = agent {
+            start_dialog_agent(&mut created, agent).await;
+        }
+        Ok::<_, ApiError>(created)
+    })
+    .await
+    .map_err(|e| {
+        warn!("create worktree task failed: {e}");
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the create failed partway ({e}) — check the rail before retrying"),
+        )
+    })?
+    .map(Json)
+}
+
+/// Whether [`start_dialog_agent`] may go on to look for the pane: the checkout's
+/// setup did not fail, and the request names a pane, a session id the daemon
+/// accepts and a prompt a launch can carry.
+fn dialog_agent_acceptable(failed_setup: bool, agent: &DialogAgentStart) -> bool {
+    !failed_setup
+        && !agent.pane.is_empty()
+        && veld_core::agent::valid_session_id(&agent.session_id)
+        && !agent.prompt.trim().is_empty()
+        && !agent.prompt.contains('\0')
+        && agent.prompt.len() <= veld_core::agent::MAX_LAUNCH_PROMPT_BYTES
+}
+
+/// Start the New worktree dialog's agent in the checkout just made, without
+/// waiting for anyone to open it.
+///
+/// **The dialog no longer switches to the new worktree** — the person stays where
+/// they were — and the window starts an agent only when it shows the worktree, so
+/// before this the prompt sat unread until the row was clicked. This is the
+/// hand-off path (`worktree.autostartHandoffs`, [`record_handoff`]) with the
+/// person's own prompt: the agent is recorded as the checkout's pending pane,
+/// marked `Launching`, and started detached; the window's tab then attaches to
+/// it as it does to a started hand-off.
+///
+/// **Not gated on `worktree.autostartHandoffs`.** That setting is about agents
+/// starting each other unattended; here the person just wrote the prompt and
+/// pressed Create, which is the consent the setting stands in for.
+///
+/// **The session id is the window's**, unlike `create_handoff`'s, which the
+/// daemon mints: the window uploads the dialog's files against it before the
+/// create, so it must exist first. Only its shape is checked here; a clash with a
+/// live session or a start in progress is refused further on (`begin_autostart`,
+/// `prepare_ticket`), and gives the row back to waiting rather than reaching
+/// another session.
+///
+/// **The row is marked as the dialog's** ([`veld_core::db::Db::put_dialog_handoff`]):
+/// if the start fails after this returns — no input within the wait, the agent
+/// exits, the daemon restarts — it goes back to waiting, and the window starts it
+/// on the next open as the person's own prompt rather than as a task an agent
+/// handed off.
+///
+/// Anything that stops it leaves no trace and no `handoff` on the answer, and the
+/// window falls back to starting the agent itself when the worktree is first
+/// shown, as before: no agent where outfit or the git-cow hook failed (the
+/// window's own rule), an id or prompt the daemon would not take, a pane this
+/// checkout cannot start, one the main checkout declares differently
+/// ([`same_pane_in`]: the branch may be anyone's), or no free slot.
+async fn start_dialog_agent(created: &mut CreatedWorktreeView, agent: DialogAgentStart) {
+    let failed_setup = created.outfit.as_ref().is_some_and(|o| o.error.is_some())
+        || created
+            .git_cow
+            .as_ref()
+            .is_some_and(|r| r.post_checkout_error.is_some());
+    if !dialog_agent_acceptable(failed_setup, &agent) {
+        return;
+    }
+    let DialogAgentStart {
+        pane: wanted,
+        session_id,
+        prompt,
+    } = agent;
+    let worktree_id = created.worktree.worktree.id;
+    let main_checkout = created.worktree.worktree.repo_root.clone();
+    let path = created.worktree.worktree.path.clone();
+    let Some(pane) = handoff_autostart_pane(&created.worktree.ide.panes, &wanted) else {
+        return;
+    };
+    let (session, text) = (session_id.clone(), prompt.clone());
+    let started = crate::offload::blocking(move || {
+        if !same_pane_in(FsPath::new(&main_checkout), FsPath::new(&path), &pane) {
+            return None;
+        }
+        if !super::pty::begin_autostart(&session_id) {
+            return None;
+        }
+        let db = match open_desktop_db() {
+            Ok(db) => db,
+            Err(_) => {
+                super::pty::end_autostart(&session_id);
+                return None;
+            }
+        };
+        // Recorded and marked `Launching` in one step, so no window reads it
+        // `Waiting` and starts a second agent alongside.
+        let marked = db
+            .put_dialog_handoff(worktree_id, &session_id, &pane, &prompt)
+            .and_then(|()| {
+                db.set_handoff_launch(
+                    worktree_id,
+                    &session_id,
+                    veld_core::db::HandoffLaunch::Waiting,
+                    veld_core::db::HandoffLaunch::Launching,
+                    Some(&pane),
+                )
+            });
+        if !matches!(marked, Ok(true)) {
+            if let Err(e) = &marked {
+                warn!("agent for worktree {worktree_id} not recorded: {e}");
+            }
+            let _ = db.finish_handoff(worktree_id, &session_id);
+            super::pty::end_autostart(&session_id);
+            return None;
+        }
+        Some(pane)
+    })
+    .await;
+    let Some(pane) = started else {
+        return;
+    };
+    created.worktree.handoff = Some(HandoffView {
+        session_id: session.clone(),
+        pane: pane.clone(),
+        started: true,
+        from_dialog: true,
+    });
+    // Not awaited: the answer says the worktree exists now, and the agent may
+    // take a minute to open an input.
+    tokio::spawn(super::pty::autostart_handoff(
+        worktree_id,
+        session,
+        pane,
+        text,
+    ));
 }
 
 /// Refuse an outfit profile that outfit would not apply here, before anything is
@@ -5585,6 +5750,7 @@ async fn create_handoff(
         marker_color: None,
         outfit_chosen: body.outfit.as_deref().is_some_and(|n| !n.trim().is_empty()),
         progress_key: None,
+        agent_start: None,
         outfit,
     };
     let agent = agent.unwrap_or_default().to_owned();
@@ -6427,8 +6593,9 @@ impl Drop for HandoffInFlight {
 /// `started` says the daemon already launched it (`worktree.autostartHandoffs`):
 /// the window then attaches to the running session and neither reviews nor types
 /// the prompt. `409 starting` while the daemon is still handing it the prompt.
-/// `relaunch` says a daemon-started agent died before anyone opened it, so the
-/// prompt has run once in this checkout already.
+/// `relaunch` says a daemon-started agent died before anyone opened it, or its
+/// start was cut off mid-delivery, so the prompt may have run once in this
+/// checkout already.
 ///
 /// Reading does not retire it; spawning the session does (`pty::finish_agent_handoff`),
 /// so a window that reads it and then reloads leaves it for the next one. A
@@ -6466,14 +6633,23 @@ async fn get_handoff(
         } else {
             HandoffLaunch::Waiting
         };
+        // Dead: whether it got the prompt before it died is unknown, so the row
+        // remembers its start was cut off and the window asks before sending it
+        // again.
         let session = handoff.session_id.clone();
         crate::offload::blocking(move || {
-            open_desktop_db()?
-                .set_handoff_launch(id, &session, HandoffLaunch::Launching, to, None)
-                .map_err(write_err)
+            let db = open_desktop_db()?;
+            db.set_handoff_launch(id, &session, HandoffLaunch::Launching, to, None)
+                .map_err(write_err)?;
+            if to == HandoffLaunch::Waiting {
+                db.mark_handoff_interrupted(id, &session)
+                    .map_err(write_err)?;
+            }
+            Ok::<_, ApiError>(())
         })
         .await?;
         handoff.launch = to;
+        handoff.interrupted |= to == HandoffLaunch::Waiting;
     }
     // The daemon is handing the agent its prompt right now. Nothing to start and
     // nothing to attach to yet: a window typing into the agent mid-paste would
@@ -6526,7 +6702,10 @@ async fn get_handoff(
         "pane": handoff.pane,
         "prompt": handoff.prompt,
         "started": handoff.launch == HandoffLaunch::Running,
-        "relaunch": relaunch,
+        // Also after a start cut off mid-delivery (`interrupted`): the prompt may
+        // have reached the agent, so it is reviewed rather than resent unasked.
+        "relaunch": relaunch || handoff.interrupted,
+        "from_dialog": handoff.from_dialog,
     })))
 }
 
@@ -7482,6 +7661,74 @@ mod tests {
             close_on_exit: true,
             fixed_label: false,
         }
+    }
+
+    #[test]
+    fn a_dialog_agent_starts_only_on_a_clean_setup_and_a_request_it_can_carry() {
+        let start = |pane: &str, session_id: &str, prompt: &str| DialogAgentStart {
+            pane: pane.to_owned(),
+            session_id: session_id.to_owned(),
+            prompt: prompt.to_owned(),
+        };
+        let ok = start("claude", "0f3c9a", "fix the login timeout");
+        assert!(dialog_agent_acceptable(false, &ok));
+        // Outfit or the git-cow hook failed: no agent, as the window's own rule.
+        assert!(!dialog_agent_acceptable(true, &ok));
+        assert!(!dialog_agent_acceptable(false, &start("", "0f3c9a", "go")));
+        // An id the daemon would not use as a map key or in a log line.
+        assert!(!dialog_agent_acceptable(
+            false,
+            &start("claude", "a\r\nb", "go")
+        ));
+        assert!(!dialog_agent_acceptable(
+            false,
+            &start("claude", "0f3c9a", "  \n ")
+        ));
+        let long = "x".repeat(veld_core::agent::MAX_LAUNCH_PROMPT_BYTES + 1);
+        assert!(!dialog_agent_acceptable(
+            false,
+            &start("claude", "0f3c9a", &long)
+        ));
+        // No launch path carries a NUL; refused here rather than after the row
+        // was recorded and the start had failed.
+        assert!(!dialog_agent_acceptable(
+            false,
+            &start("claude", "0f3c9a", "fix\0it")
+        ));
+    }
+
+    /// A create that starts an agent is a launch: a page rebound to the daemon
+    /// still names itself in `Host`, and is refused before anything is made.
+    #[tokio::test]
+    async fn a_create_that_starts_an_agent_refuses_a_foreign_host() {
+        let body: CreateWorktreeBody = serde_json::from_str(
+            r#"{"repo_root":"/nowhere","branch":"b","agent_start":{"pane":"claude","session_id":"s1","prompt":"go"}}"#,
+        )
+        .unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("host", "evil.example:19899".parse().unwrap());
+        let refused = create_worktree(headers, Json(body)).await.err().unwrap();
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn the_create_body_takes_the_dialogs_agent_and_other_callers_need_none() {
+        let body: CreateWorktreeBody = serde_json::from_str(
+            r#"{"repo_root":"/r","branch":"b","agent_start":{"pane":"claude","session_id":"s1","prompt":"go"}}"#,
+        )
+        .unwrap();
+        let agent = body.agent_start.expect("agent_start read");
+        assert_eq!(
+            (
+                agent.pane.as_str(),
+                agent.session_id.as_str(),
+                agent.prompt.as_str()
+            ),
+            ("claude", "s1", "go")
+        );
+        let plain: CreateWorktreeBody =
+            serde_json::from_str(r#"{"repo_root":"/r","branch":"b"}"#).unwrap();
+        assert!(plain.agent_start.is_none());
     }
 
     #[test]

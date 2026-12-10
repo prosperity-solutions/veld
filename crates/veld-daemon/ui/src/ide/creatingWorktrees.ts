@@ -33,6 +33,7 @@
 
 import type { CreatePhase, CreateWorktreeSource } from "../api";
 import { MAX_DRAFT_CHARS } from "./promptDraft";
+import { isPastable, launchPrompt } from "../panes/terminalPaste";
 
 /** One create in flight, as the rail and the next dialog need to know it. */
 export interface CreatingWorktree {
@@ -161,6 +162,16 @@ function isDraftOf(stored: string, sent: string): boolean {
  */
 export function clearsDraft(stored: string, carried: string): boolean {
   return isDraftOf(stored, carried);
+}
+
+/**
+ * [`clearsDraft`] for a message as `agentStartMessage` built it: the text, then
+ * a blank line and the files' `@"path"` mentions. The draft holds only the text,
+ * so the mentions are taken off before comparing.
+ */
+export function launchClearsDraft(stored: string, message: string): boolean {
+  const withFiles = /^([\s\S]*?)\n\n(@"[^"]*")(?: @"[^"]*")*$/.exec(message);
+  return isDraftOf(stored, withFiles ? (withFiles[1] ?? "") : message);
 }
 
 /**
@@ -311,4 +322,45 @@ export function newProgressKey(): string {
   const c = globalThis.crypto;
   if (c && typeof c.randomUUID === "function") return c.randomUUID();
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/** What [`agentStartMessage`] needs from the daemon, passed in so it can be tested. */
+export interface StartUploads {
+  /** `api.ptyReserveUploads`: let files go up for a session not started yet. */
+  reserve: (sessionId: string) => Promise<void>;
+  /** `api.ptyPasteFile`: write one, and answer where it landed. */
+  upload: (sessionId: string, file: Blob, name: string) => Promise<string>;
+}
+
+/**
+ * The first message for the daemon to start the dialog's agent on
+ * (`agent_start` on the create), or `null` to leave the start to the window.
+ *
+ * The files have to be on disk before the create, because their paths are part
+ * of the message: those the shell knows a path for go as they are, the rest are
+ * uploaded against `sessionId`, the session the daemon will start. **All or
+ * nothing:** a file that cannot go up, or a path no message can carry, answers
+ * `null`, and the window starts the agent itself when the worktree is first
+ * shown, retrying the uploads and saying which failed — as it did before the
+ * daemon could start it.
+ */
+export async function agentStartMessage(
+  prompt: string,
+  files: readonly { file: File; path: string | null }[],
+  sessionId: string,
+  io: StartUploads,
+): Promise<string | null> {
+  if (prompt.trim() === "") return null;
+  const paths: string[] = [];
+  try {
+    if (files.some((f) => f.path === null)) await io.reserve(sessionId);
+    for (const f of files) {
+      paths.push(f.path ?? (await io.upload(sessionId, f.file, f.file.name)));
+    }
+  } catch (e) {
+    console.warn("veld: could not upload the new worktree's files; its agent starts when it is opened", e);
+    return null;
+  }
+  if (!paths.every(isPastable)) return null;
+  return launchPrompt(prompt, paths);
 }

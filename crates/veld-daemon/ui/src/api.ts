@@ -419,7 +419,8 @@ export type CreateWorktreeSource =
 /**
  * `GET /api/worktrees/{id}/handoff`. `starting` while the daemon is still handing
  * the agent its prompt; `relaunch` when an agent the daemon started died before
- * anyone opened it, so this prompt already ran once in the checkout.
+ * anyone opened it, or its start was cut off mid-delivery, so this prompt may
+ * already have run once in the checkout.
  */
 export type HandoffRead =
   | { starting: true }
@@ -433,6 +434,11 @@ export interface WorktreeHandoff {
    *  starting or running, so no hourglass; from `GET …/handoff`, running — the
    *  window attaches to `session_id` and neither reviews nor types the prompt. */
   started: boolean;
+  /** The New worktree dialog's own prompt, not a task an agent handed off: the
+   *  daemon started it for the person who pressed Create, and this row is what
+   *  is left when that start failed. Started on open without the hand-off
+   *  review; absent from a daemon that predates it. */
+  from_dialog?: boolean;
 }
 
 /** Mirrors `veld_core::db::WorktreeLink`. A link an agent pinned to a worktree
@@ -1952,6 +1958,13 @@ export const api = {
      * is still open. Omit it and nothing is recorded.
      */
     progress_key?: string;
+    /**
+     * The agent for the daemon to start as soon as the checkout exists, on
+     * `prompt` — the files' paths already in it. The answer's `handoff` says
+     * whether it did (`started`, under `session_id`); absent, the start is the
+     * window's.
+     */
+    agent_start?: { pane: string; session_id: string; prompt: string };
   }) =>
     request<CreatedWorktree>("/api/worktrees", {
       method: "POST",

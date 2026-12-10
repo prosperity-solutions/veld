@@ -531,7 +531,7 @@ export const PROMOTIONS: Promotion[] = [
     since: "2026-12-10",
     eyebrow: "Changed",
     headline: "Keep working while a worktree is made",
-    body: "Create no longer waits for the fetch and setup hook. The dialog drops into its new row; carry on where you are and open it when it says it's ready.",
+    body: "Create no longer waits for the checkout. The dialog drops into its new row and its agent starts on your prompt once it's ready. Carry on where you are.",
     glyph: "panes",
   },
 ];

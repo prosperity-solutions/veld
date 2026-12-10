@@ -124,6 +124,36 @@ pub struct Handoff {
     /// Where the daemon's own start of this agent stands
     /// (`worktree.autostartHandoffs`).
     pub launch: HandoffLaunch,
+    /// Recorded by the New worktree dialog for the person's own prompt, not
+    /// handed off by an agent (v26).
+    pub from_dialog: bool,
+    /// The daemon's start of this agent was cut off mid-delivery — the daemon
+    /// stopped, or the start lost its last write — so nobody can say whether the
+    /// agent got the prompt before it was hung up (v26). The window shows it for
+    /// review rather than sending it again unasked.
+    pub interrupted: bool,
+}
+
+/// What a listing needs of a pending hand-off: everything but the prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffSession {
+    pub session_id: String,
+    pub pane: String,
+    /// The daemon took the start on ([`HandoffLaunch::taken`]).
+    pub taken: bool,
+    /// See [`Handoff::from_dialog`].
+    pub from_dialog: bool,
+}
+
+impl HandoffSession {
+    fn from_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            session_id: r.get(at)?,
+            pane: r.get(at + 1)?,
+            taken: r.get::<_, i64>(at + 2)? != 0,
+            from_dialog: r.get::<_, i64>(at + 3)? != 0,
+        })
+    }
 }
 
 impl Db {
@@ -138,16 +168,49 @@ impl Db {
         pane: &str,
         prompt: &str,
     ) -> Result<(), DbError> {
+        self.put_handoff_as(worktree_id, session_id, pane, prompt, false)
+    }
+
+    /// [`Self::put_handoff`] for the New worktree dialog's own prompt
+    /// ([`Handoff::from_dialog`]).
+    pub fn put_dialog_handoff(
+        &self,
+        worktree_id: i64,
+        session_id: &str,
+        pane: &str,
+        prompt: &str,
+    ) -> Result<(), DbError> {
+        self.put_handoff_as(worktree_id, session_id, pane, prompt, true)
+    }
+
+    fn put_handoff_as(
+        &self,
+        worktree_id: i64,
+        session_id: &str,
+        pane: &str,
+        prompt: &str,
+        from_dialog: bool,
+    ) -> Result<(), DbError> {
         self.lock().execute(
-            "INSERT INTO worktree_handoffs (worktree_id, session_id, pane, prompt, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO worktree_handoffs
+                 (worktree_id, session_id, pane, prompt, created_at, from_dialog)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(worktree_id) DO UPDATE SET
                  session_id = excluded.session_id,
                  pane = excluded.pane,
                  prompt = excluded.prompt,
                  created_at = excluded.created_at,
-                 started = 0",
-            params![worktree_id, session_id, pane, prompt, now_str()],
+                 started = 0,
+                 from_dialog = excluded.from_dialog,
+                 interrupted = 0",
+            params![
+                worktree_id,
+                session_id,
+                pane,
+                prompt,
+                now_str(),
+                i64::from(from_dialog)
+            ],
         )?;
         Ok(())
     }
@@ -157,7 +220,8 @@ impl Db {
         let conn = self.lock();
         Ok(conn
             .query_row(
-                "SELECT worktree_id, session_id, pane, prompt, created_at, started
+                "SELECT worktree_id, session_id, pane, prompt, created_at, started, from_dialog,
+                        interrupted
                  FROM worktree_handoffs WHERE worktree_id = ?1",
                 params![worktree_id],
                 |r| {
@@ -168,29 +232,26 @@ impl Db {
                         prompt: r.get(3)?,
                         created_at: r.get(4)?,
                         launch: HandoffLaunch::from_column(r.get(5)?),
+                        from_dialog: r.get::<_, i64>(6)? != 0,
+                        interrupted: r.get::<_, i64>(7)? != 0,
                     })
                 },
             )
             .optional()?)
     }
 
-    /// The session id, pane and whether the daemon took the start on
-    /// ([`HandoffLaunch::taken`]) of a worktree's pending hand-off, without the
+    /// A worktree's pending hand-off ([`HandoffSession`]), without the
     /// prompt — what every rail poll carries, where a prompt of up to 64 KiB per
     /// worktree would be paid for on every refresh by a client that only needs
     /// to know there is one.
-    pub fn handoff_session(
-        &self,
-        worktree_id: i64,
-    ) -> Result<Option<(String, String, bool)>, DbError> {
+    pub fn handoff_session(&self, worktree_id: i64) -> Result<Option<HandoffSession>, DbError> {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(
-            "SELECT session_id, pane, started FROM worktree_handoffs WHERE worktree_id = ?1",
+            "SELECT session_id, pane, started, from_dialog FROM worktree_handoffs
+             WHERE worktree_id = ?1",
         )?;
         Ok(stmt
-            .query_row(params![worktree_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
-            })
+            .query_row(params![worktree_id], |r| HandoffSession::from_row(r, 0))
             .optional()?)
     }
 
@@ -205,22 +266,20 @@ impl Db {
         Ok(n > 0)
     }
 
-    /// Every pending hand-off in a repo, by worktree id, as `(session_id, pane,
-    /// taken)` — [`Self::handoff_session`] for a whole listing in one query.
+    /// Every pending hand-off in a repo, by worktree id —
+    /// [`Self::handoff_session`] for a whole listing in one query.
     pub fn handoff_sessions(
         &self,
         repo_root: &std::path::Path,
-    ) -> Result<std::collections::HashMap<i64, (String, String, bool)>, DbError> {
+    ) -> Result<std::collections::HashMap<i64, HandoffSession>, DbError> {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(
-            "SELECT h.worktree_id, h.session_id, h.pane, h.started FROM worktree_handoffs h
+            "SELECT h.worktree_id, h.session_id, h.pane, h.started, h.from_dialog
+             FROM worktree_handoffs h
              JOIN worktrees w ON w.id = h.worktree_id WHERE w.repo_root = ?1",
         )?;
         let rows = stmt.query_map(params![repo_root.to_string_lossy()], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0),
-            ))
+            Ok((r.get::<_, i64>(0)?, HandoffSession::from_row(r, 1)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -282,10 +341,25 @@ impl Db {
             .query_map(params![launching], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         conn.execute(
-            "UPDATE worktree_handoffs SET started = ?2 WHERE started = ?1",
+            "UPDATE worktree_handoffs SET started = ?2, interrupted = 1 WHERE started = ?1",
             params![launching, waiting],
         )?;
         Ok(rows)
+    }
+
+    /// Mark a hand-off whose start was cut off mid-delivery ([`Handoff::interrupted`]),
+    /// matched on its session like [`Db::set_handoff_launch`]. Returns whether it did.
+    pub fn mark_handoff_interrupted(
+        &self,
+        worktree_id: i64,
+        session_id: &str,
+    ) -> Result<bool, DbError> {
+        let n = self.lock().execute(
+            "UPDATE worktree_handoffs SET interrupted = 1
+             WHERE worktree_id = ?1 AND session_id = ?2",
+            params![worktree_id, session_id],
+        )?;
+        Ok(n > 0)
     }
 
     /// Replace a pending hand-off's prompt with the one its reviewer edited, so a
@@ -363,7 +437,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             db.handoff_session(wt).unwrap(),
-            Some(("sess-1".to_owned(), "claude".to_owned(), false))
+            Some(HandoffSession {
+                session_id: "sess-1".to_owned(),
+                pane: "claude".to_owned(),
+                taken: false,
+                from_dialog: false,
+            })
         );
         assert!(!db.finish_handoff(wt, "a-shell-beside-it").unwrap());
         assert!(db.handoff(wt).unwrap().is_some());
@@ -382,7 +461,59 @@ mod tests {
         db.put_handoff(other, "sess-c", "", "p").unwrap();
         let got = db.handoff_sessions(std::path::Path::new("/r")).unwrap();
         assert_eq!(got.len(), 1);
-        assert_eq!(got[&a], ("sess-a".to_owned(), "claude".to_owned(), false));
+        assert_eq!(got[&a].session_id, "sess-a");
+        assert_eq!(got[&a].pane, "claude");
+        assert!(!got[&a].taken && !got[&a].from_dialog);
+    }
+
+    /// The dialog's row says so, and an agent's hand-off recorded over it later
+    /// does not inherit the mark: the review it would skip is the agent's.
+    #[test]
+    fn a_dialog_handoff_is_marked_and_an_agents_replaces_the_mark() {
+        let (_dir, db) = test_db();
+        let wt = seed_worktree(&db, "/r", "/r/_wt/a");
+        db.put_dialog_handoff(wt, "sess-1", "claude", "my own prompt")
+            .unwrap();
+        assert!(db.handoff(wt).unwrap().unwrap().from_dialog);
+        assert!(db.handoff_session(wt).unwrap().unwrap().from_dialog);
+        assert!(db.handoff_sessions(std::path::Path::new("/r")).unwrap()[&wt].from_dialog);
+        db.put_handoff(wt, "sess-2", "claude", "an agent's task")
+            .unwrap();
+        assert!(!db.handoff(wt).unwrap().unwrap().from_dialog);
+    }
+
+    /// A start the daemon lost mid-delivery is remembered as such, so the next
+    /// window asks before sending the prompt again; a later hand-off starts clean.
+    #[test]
+    fn an_interrupted_start_is_remembered_until_the_row_is_replaced() {
+        let (_dir, db) = test_db();
+        let wt = seed_worktree(&db, "/r", "/r/_wt/a");
+        db.put_dialog_handoff(wt, "sess-1", "claude", "my own prompt")
+            .unwrap();
+        assert!(!db.handoff(wt).unwrap().unwrap().interrupted);
+        assert!(
+            db.set_handoff_launch(
+                wt,
+                "sess-1",
+                HandoffLaunch::Waiting,
+                HandoffLaunch::Launching,
+                None
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            db.reset_launching_handoffs().unwrap(),
+            vec![(wt, "sess-1".to_owned())]
+        );
+        let back = db.handoff(wt).unwrap().unwrap();
+        assert_eq!(back.launch, HandoffLaunch::Waiting);
+        assert!(back.interrupted && back.from_dialog);
+        db.put_dialog_handoff(wt, "sess-2", "claude", "again")
+            .unwrap();
+        assert!(!db.handoff(wt).unwrap().unwrap().interrupted);
+        assert!(!db.mark_handoff_interrupted(wt, "sess-1").unwrap());
+        assert!(db.mark_handoff_interrupted(wt, "sess-2").unwrap());
+        assert!(db.handoff(wt).unwrap().unwrap().interrupted);
     }
 
     /// Declared twice, here and as `HANDOFF_LANE` in the UI's `model.ts`, with
