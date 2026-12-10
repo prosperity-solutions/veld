@@ -532,10 +532,10 @@ impl Serialize for ConfigValue {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
         // The terse form round-trips when there is nothing else to say.
-        if !self.secret {
-            if let SecretSource::Literal(v) = &self.source {
-                return s.serialize_str(v);
-            }
+        if !self.secret
+            && let SecretSource::Literal(v) = &self.source
+        {
+            return s.serialize_str(v);
         }
         let mut m = s.serialize_map(Some(2))?;
         match &self.source {
@@ -2954,12 +2954,11 @@ pub fn resolve_variant(
         node.ports.as_ref().map(|p| p.as_ref()),
         variant.ports.as_ref().map(|p| p.as_ref()),
     );
-    if let Some(primary) = ports.primary.clone() {
-        if let Some(entry) = ports.ports.get_mut(&primary) {
-            if entry.share.is_none() {
-                entry.share = node_share.clone();
-            }
-        }
+    if let Some(primary) = ports.primary.clone()
+        && let Some(entry) = ports.ports.get_mut(&primary)
+        && entry.share.is_none()
+    {
+        entry.share = node_share.clone();
     }
 
     ResolvedVariant {
@@ -3167,19 +3166,18 @@ pub fn parse_config_with_files(path: &Path) -> Result<crate::include::LoadedConf
     // `VeldConfig::deferred_findings` for why a duplicate key must not fail the
     // load.
     for file in &loaded.files {
-        if let Ok(text) = std::fs::read_to_string(&file.path) {
-            if let Ok(json) = crate::jsonc::strip(&text) {
-                if let Err(e) = crate::jsonc::reject_duplicate_keys(&json) {
-                    loaded.config.deferred_findings.push(Finding::error(
-                        "duplicate-key",
-                        file.relative.display().to_string(),
-                        format!(
-                            "{e}. serde_json keeps the last value, so one of the two is \
+        if let Ok(text) = std::fs::read_to_string(&file.path)
+            && let Ok(json) = crate::jsonc::strip(&text)
+            && let Err(e) = crate::jsonc::reject_duplicate_keys(&json)
+        {
+            loaded.config.deferred_findings.push(Finding::error(
+                "duplicate-key",
+                file.relative.display().to_string(),
+                format!(
+                    "{e}. serde_json keeps the last value, so one of the two is \
                              being silently ignored"
-                        ),
-                    ));
-                }
-            }
+                ),
+            ));
         }
     }
     Ok(loaded)
@@ -4261,19 +4259,17 @@ fn looks_like_a_credential(value: &str) -> bool {
         return true;
     }
     // `scheme://user:pass@host` — the classic accidental commit.
-    if let Some((scheme, rest)) = v.split_once("://") {
-        if !scheme.is_empty() && !scheme.contains(char::is_whitespace) {
-            if let Some((authority, _)) = rest.split_once('/').or(Some((rest, ""))) {
-                if let Some((userinfo, _)) = authority.split_once('@') {
-                    if let Some((_, password)) = userinfo.split_once(':') {
-                        // An empty or placeholder-length password is not worth a
-                        // warning; `postgres://user:postgres@localhost` in a local
-                        // dev config is the legitimate fixed-credential case.
-                        return password.len() >= 12;
-                    }
-                }
-            }
-        }
+    if let Some((scheme, rest)) = v.split_once("://")
+        && !scheme.is_empty()
+        && !scheme.contains(char::is_whitespace)
+        && let Some((authority, _)) = rest.split_once('/').or(Some((rest, "")))
+        && let Some((userinfo, _)) = authority.split_once('@')
+        && let Some((_, password)) = userinfo.split_once(':')
+    {
+        // An empty or placeholder-length password is not worth a
+        // warning; `postgres://user:postgres@localhost` in a local
+        // dev config is the legitimate fixed-credential case.
+        return password.len() >= 12;
     }
     false
 }
@@ -4386,19 +4382,19 @@ fn check_secret_usage(config: &VeldConfig, out: &mut Vec<Finding>) {
             (format!("nodes.{node_name}.env"), node.env.as_ref()),
         ] {
             for (key, value) in env.into_iter().flatten() {
-                if let Some(literal) = value.as_ref().and_then(|v| v.as_literal()) {
-                    if looks_like_a_credential(literal) {
-                        out.push(Finding::warning(
-                            "credential-shaped-literal",
-                            format!("{level}.{key}"),
-                            "this value looks like a real credential written into the \
+                if let Some(literal) = value.as_ref().and_then(|v| v.as_literal())
+                    && looks_like_a_credential(literal)
+                {
+                    out.push(Finding::warning(
+                        "credential-shaped-literal",
+                        format!("{level}.{key}"),
+                        "this value looks like a real credential written into the \
                              config, where it lands in version control. Use \
                              `{ \"env\": … }`, `{ \"file\": … }`, or `{ \"argv\": … }` to \
                              keep it out. (A deliberate fixed local credential is fine — \
                              mark it `{ \"value\": …, \"secret\": true }` and this stays \
                              quiet.)",
-                        ));
-                    }
+                    ));
                 }
             }
         }
@@ -4406,17 +4402,17 @@ fn check_secret_usage(config: &VeldConfig, out: &mut Vec<Finding>) {
         for (variant_name, variant) in &node.variants {
             let base = format!("nodes.{node_name}.variants.{variant_name}");
             for (key, value) in variant.env.iter().flatten() {
-                if let Some(literal) = value.as_ref().and_then(|v| v.as_literal()) {
-                    if looks_like_a_credential(literal) {
-                        out.push(Finding::warning(
-                            "credential-shaped-literal",
-                            format!("{base}.env.{key}"),
-                            "this value looks like a real credential written into the \
+                if let Some(literal) = value.as_ref().and_then(|v| v.as_literal())
+                    && looks_like_a_credential(literal)
+                {
+                    out.push(Finding::warning(
+                        "credential-shaped-literal",
+                        format!("{base}.env.{key}"),
+                        "this value looks like a real credential written into the \
                              config, where it lands in version control. Use \
                              `{ \"env\": … }`, `{ \"file\": … }`, or `{ \"argv\": … }` to \
                              keep it out.",
-                        ));
-                    }
+                    ));
                 }
             }
 
@@ -5347,41 +5343,41 @@ impl BuiltinSite {
         // `urls.<port>` gets its own remedy because the reason it is missing is
         // usually the *protocol*, not a typo — and only the config knows that.
         if let Some(rest) = name.strip_prefix("urls.") {
-            if self.kind == BuiltinScopeKind::ServerNode {
-                if let Some((port, piece)) = split_url_ref(rest) {
-                    if !piece.is_empty() && !URL_PIECES.contains(&piece) {
-                        let pieces: Vec<&str> = URL_PIECES
-                            .iter()
-                            .copied()
-                            .filter(|p| !p.is_empty())
-                            .collect();
-                        return format!(
-                            "`{piece}` is not a URL piece. Use one of: {}, or \
+            if self.kind == BuiltinScopeKind::ServerNode
+                && let Some((port, piece)) = split_url_ref(rest)
+            {
+                if !piece.is_empty() && !URL_PIECES.contains(&piece) {
+                    let pieces: Vec<&str> = URL_PIECES
+                        .iter()
+                        .copied()
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    return format!(
+                        "`{piece}` is not a URL piece. Use one of: {}, or \
                              `${{veld.urls.{port}}}` for the whole URL",
-                            pieces.join(", ")
-                        );
-                    }
-                    if self.ports.iter().any(|p| p == port) {
-                        return format!(
-                            "port `{port}` is not `\"protocol\": \"http\"`, so veld gives it \
+                        pieces.join(", ")
+                    );
+                }
+                if self.ports.iter().any(|p| p == port) {
+                    return format!(
+                        "port `{port}` is not `\"protocol\": \"http\"`, so veld gives it \
                              no hostname and it has no URL. Mark it \
                              `{{ \"port\": …, \"protocol\": \"http\" }}`, or use \
                              `${{veld.ports.{port}}}` for the port number"
-                        );
-                    }
-                    if self.http_ports.is_empty() {
-                        return format!(
-                            "`${{veld.urls.{port}}}` refers to a named http port, but this \
-                             node has none. Use `${{veld.url}}` for the primary URL"
-                        );
-                    }
-                    let mut names = self.http_ports.clone();
-                    names.sort();
-                    return format!(
-                        "this node declares no http port named `{port}`. It has: {}",
-                        names.join(", ")
                     );
                 }
+                if self.http_ports.is_empty() {
+                    return format!(
+                        "`${{veld.urls.{port}}}` refers to a named http port, but this \
+                             node has none. Use `${{veld.url}}` for the primary URL"
+                    );
+                }
+                let mut names = self.http_ports.clone();
+                names.sort();
+                return format!(
+                    "this node declares no http port named `{port}`. It has: {}",
+                    names.join(", ")
+                );
             }
             return format!("`${{veld.{name}}}` is not available here");
         }
@@ -5866,18 +5862,18 @@ fn check_share_ttls(config: &VeldConfig, out: &mut Vec<Finding>) {
         ("peer_ttl_minutes", sharing.peer_ttl_minutes),
         ("web_ttl_minutes", sharing.web_ttl_minutes),
     ] {
-        if let Some(minutes) = value {
-            if !(MIN..=MAX).contains(&minutes) {
-                out.push(Finding::warning(
-                    RULE,
-                    format!("sharing.{field}"),
-                    format!(
-                        "{minutes} is outside {MIN}–{MAX} minutes; the daemon will use \
+        if let Some(minutes) = value
+            && !(MIN..=MAX).contains(&minutes)
+        {
+            out.push(Finding::warning(
+                RULE,
+                format!("sharing.{field}"),
+                format!(
+                    "{minutes} is outside {MIN}–{MAX} minutes; the daemon will use \
                          {} instead",
-                        minutes.clamp(MIN, MAX)
-                    ),
-                ));
-            }
+                    minutes.clamp(MIN, MAX)
+                ),
+            ));
         }
     }
 }

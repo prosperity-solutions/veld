@@ -707,10 +707,8 @@ pub(crate) async fn restart_blocker(privileged: bool) -> Option<String> {
     // the probe first, root ran it within one watcher tick instead of never. A
     // file caught mid-write now reads as "not signed" for a tick rather than
     // "does not execute yet"; the watcher retries every tick either way.
-    if privileged {
-        if let Some(reason) = signing::relaunch_guard(exe) {
-            return Some(reason);
-        }
+    if privileged && let Some(reason) = signing::relaunch_guard(exe) {
+        return Some(reason);
     }
     if !binary_executes(exe).await {
         return Some(format!(

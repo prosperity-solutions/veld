@@ -370,10 +370,10 @@ async fn run(args: Args) -> Result<()> {
     // cold boot the helper/Caddy may not be reachable yet when the daemon starts.
     tokio::spawn(async {
         for attempt in 0..5u64 {
-            if let Ok(helper) = veld_core::helper::HelperClient::connect().await {
-                if helper.remove_routes_by_prefix("veld-join-").await.is_ok() {
-                    break;
-                }
+            if let Ok(helper) = veld_core::helper::HelperClient::connect().await
+                && helper.remove_routes_by_prefix("veld-join-").await.is_ok()
+            {
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_secs(2 * (attempt + 1))).await;
         }
@@ -394,11 +394,11 @@ async fn run(args: Args) -> Result<()> {
                 "upstream": upstream,
             });
             for attempt in 0..5u64 {
-                if let Ok(helper) = veld_core::helper::HelperClient::connect().await {
-                    if helper.add_route(route.clone()).await.is_ok() {
-                        info!("management route registered: https://{host}");
-                        return;
-                    }
+                if let Ok(helper) = veld_core::helper::HelperClient::connect().await
+                    && helper.add_route(route.clone()).await.is_ok()
+                {
+                    info!("management route registered: https://{host}");
+                    return;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(2 * (attempt + 1))).await;
             }
@@ -527,10 +527,10 @@ async fn run(args: Args) -> Result<()> {
 
     // Deregister the dev-instance management route (best-effort — a stale
     // route only 502s until the next dev daemon re-registers it).
-    if let Some(host) = veld_core::instance::management_host() {
-        if let Ok(helper) = veld_core::helper::HelperClient::connect().await {
-            let _ = helper.remove_route(&format!("veld-mgmt-{host}")).await;
-        }
+    if let Some(host) = veld_core::instance::management_host()
+        && let Ok(helper) = veld_core::helper::HelperClient::connect().await
+    {
+        let _ = helper.remove_route(&format!("veld-mgmt-{host}")).await;
     }
 
     // And the file origin's route, for a stronger reason than the one above. The

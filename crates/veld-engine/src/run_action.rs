@@ -463,27 +463,27 @@ async fn build_env(
     // `${vars.*}` (by design — see the Availability notes), so a node env that
     // references a var cannot resolve here. That must not block the action it
     // was attached to; it just means that env doesn't reach the action.
-    if let Some(resolved) = config.resolved(&node_state.node_name, &node_state.variant) {
-        if let Some(env_cfg) = resolved.env {
-            if let Ok((node_env, _)) = crate::orchestrator::build_env(
-                Some(&env_cfg),
-                ctx,
-                &format!(
-                    "nodes.{}.variants.{}",
-                    node_state.node_name, node_state.variant
-                ),
-                project_root,
-            )
-            .await
-            {
-                env.extend(node_env);
-            } else {
-                tracing::warn!(
-                    node = node_state.node_name,
-                    variant = node_state.variant,
-                    "action could not resolve the node's declared env — it will not be exposed to the action"
-                );
-            }
+    if let Some(resolved) = config.resolved(&node_state.node_name, &node_state.variant)
+        && let Some(env_cfg) = resolved.env
+    {
+        if let Ok((node_env, _)) = crate::orchestrator::build_env(
+            Some(&env_cfg),
+            ctx,
+            &format!(
+                "nodes.{}.variants.{}",
+                node_state.node_name, node_state.variant
+            ),
+            project_root,
+        )
+        .await
+        {
+            env.extend(node_env);
+        } else {
+            tracing::warn!(
+                node = node_state.node_name,
+                variant = node_state.variant,
+                "action could not resolve the node's declared env — it will not be exposed to the action"
+            );
         }
     }
 

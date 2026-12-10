@@ -396,12 +396,11 @@ async fn serve(cfg: &HolderConfig, listener: UnixListener) -> anyhow::Result<()>
                     // peer that cannot take a chunk with `OUT_CHANNEL` frames of
                     // slack is not a peer to hand a live session to, and a probe
                     // that never reads must not be able to slow the shell down.
-                    if let Some(p) = &pending {
-                        if p.out.try_send((wire::OUTPUT, buf[..n].to_vec())).is_err() {
+                    if let Some(p) = &pending
+                        && p.out.try_send((wire::OUTPUT, buf[..n].to_vec())).is_err() {
                             debug!(session = %cfg.session_id, "dropping a probationary peer that is not keeping up");
                             pending = None;
                         }
-                    }
                     if let Some(c) = &conn {
                         // Awaited rather than `try_send`, because this hop is a
                         // local socket with a daemon that does nothing but drain

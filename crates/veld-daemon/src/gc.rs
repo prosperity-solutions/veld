@@ -479,20 +479,20 @@ pub(crate) async fn run_gc_pass(
             };
             while let Some(entry) = entries.next_entry().await.unwrap_or(None) {
                 let path = entry.path();
-                if let Ok(meta) = tokio::fs::metadata(&path).await {
-                    if let Ok(modified) = meta.modified() {
-                        let age = std::time::SystemTime::now()
-                            .duration_since(modified)
-                            .unwrap_or_default();
-                        let age_hours = age.as_secs() as i64 / 3600;
+                if let Ok(meta) = tokio::fs::metadata(&path).await
+                    && let Ok(modified) = meta.modified()
+                {
+                    let age = std::time::SystemTime::now()
+                        .duration_since(modified)
+                        .unwrap_or_default();
+                    let age_hours = age.as_secs() as i64 / 3600;
 
-                        if age_hours > MAX_LOG_AGE_HOURS {
-                            debug!("pruning old log file: {}", path.display());
-                            if meta.is_dir() {
-                                let _ = tokio::fs::remove_dir_all(&path).await;
-                            } else {
-                                let _ = tokio::fs::remove_file(&path).await;
-                            }
+                    if age_hours > MAX_LOG_AGE_HOURS {
+                        debug!("pruning old log file: {}", path.display());
+                        if meta.is_dir() {
+                            let _ = tokio::fs::remove_dir_all(&path).await;
+                        } else {
+                            let _ = tokio::fs::remove_file(&path).await;
                         }
                     }
                 }

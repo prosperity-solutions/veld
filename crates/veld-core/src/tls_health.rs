@@ -260,10 +260,10 @@ fn classify(der: &[u8], now: SystemTime) -> TlsHealth {
     // clock-went-backwards case, and Caddy's internal issuer does not backdate
     // (its leaves start at the moment of issuance), so it is reachable on any
     // machine that resumed with a stale clock.
-    if let Ok(valid_in) = not_before.duration_since(now) {
-        if !valid_in.is_zero() {
-            return TlsHealth::NotYetValid { valid_in };
-        }
+    if let Ok(valid_in) = not_before.duration_since(now)
+        && !valid_in.is_zero()
+    {
+        return TlsHealth::NotYetValid { valid_in };
     }
     match not_after.duration_since(now) {
         // A malformed certificate whose `notAfter` precedes its `notBefore` would

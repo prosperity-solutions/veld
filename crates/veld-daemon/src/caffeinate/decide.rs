@@ -90,15 +90,15 @@ impl Reasons {
     /// own expiry is `recompute`'s job, because only it knows the two deadlines
     /// that were combined to make this one, and only the cap opts an episode out.
     fn prune(&mut self, now: DateTime<Utc>) {
-        if let Some(Some(deadline)) = self.manual {
-            if now >= deadline {
-                self.manual = None;
-            }
+        if let Some(Some(deadline)) = self.manual
+            && now >= deadline
+        {
+            self.manual = None;
         }
-        if let Some(deadline) = self.sharing {
-            if now >= deadline {
-                self.sharing = None;
-            }
+        if let Some(deadline) = self.sharing
+            && now >= deadline
+        {
+            self.sharing = None;
         }
     }
 

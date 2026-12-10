@@ -113,10 +113,10 @@ pub async fn gate(state: &AppState, target: &SlugAuth, req: Request) -> Gate {
     }
 
     let now = chrono::Utc::now().timestamp();
-    if let Some(token) = session_cookie(req.headers()) {
-        if verify_token(&target.session_key, &target.slug, now, &token) {
-            return Gate::Allow(req);
-        }
+    if let Some(token) = session_cookie(req.headers())
+        && verify_token(&target.session_key, &target.slug, now, &token)
+    {
+        return Gate::Allow(req);
     }
 
     let next = req
@@ -134,14 +134,14 @@ async fn handle_auth(state: &AppState, target: &SlugAuth, req: Request) -> Respo
         // An already-authenticated viewer who lands on the login URL (e.g. a
         // pasted link) goes straight in instead of being re-prompted.
         let now = chrono::Utc::now().timestamp();
-        if let Some(token) = session_cookie(req.headers()) {
-            if verify_token(&target.session_key, &target.slug, now, &token) {
-                return Response::builder()
-                    .status(StatusCode::SEE_OTHER)
-                    .header(header::LOCATION, "/")
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            }
+        if let Some(token) = session_cookie(req.headers())
+            && verify_token(&target.session_key, &target.slug, now, &token)
+        {
+            return Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, "/")
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
         return login_page(StatusCode::OK, "/", None);
     }
@@ -226,18 +226,16 @@ struct LoginForm {
 /// that trusted LB — is the real client. Never trust earlier entries (the
 /// client controls them).
 fn client_ip(req: &Request, trust_forwarded: bool) -> Option<String> {
-    if trust_forwarded {
-        if let Some(xff) = req
+    if trust_forwarded
+        && let Some(xff) = req
             .headers()
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-        {
-            if let Some(last) = xff.rsplit(',').next() {
-                let last = last.trim();
-                if last.parse::<IpAddr>().is_ok() {
-                    return Some(last.to_owned());
-                }
-            }
+        && let Some(last) = xff.rsplit(',').next()
+    {
+        let last = last.trim();
+        if last.parse::<IpAddr>().is_ok() {
+            return Some(last.to_owned());
         }
     }
     req.extensions()
@@ -269,10 +267,10 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
         let Ok(s) = value.to_str() else { continue };
         for pair in s.split(';') {
             let pair = pair.trim();
-            if let Some(v) = pair.strip_prefix(SESSION_COOKIE) {
-                if let Some(v) = v.strip_prefix('=') {
-                    return Some(v.to_owned());
-                }
+            if let Some(v) = pair.strip_prefix(SESSION_COOKIE)
+                && let Some(v) = v.strip_prefix('=')
+            {
+                return Some(v.to_owned());
             }
         }
     }

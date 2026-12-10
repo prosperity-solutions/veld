@@ -726,26 +726,25 @@ impl ShareManager {
         // join is also `Custom` here (the ticket advertises the relay URL), but
         // an open relay just connects → `OkOrUnknown`, so this only prompts when
         // a relay genuinely rejects auth.
-        if matches!(choice, RelayChoice::Custom(_)) {
-            if let RelayAuth::Denied(relay_url) =
+        if matches!(choice, RelayChoice::Custom(_))
+            && let RelayAuth::Denied(relay_url) =
                 relay_auth_status(&endpoint, RELAY_AUTH_TIMEOUT).await
-            {
-                // Evict this endpoint: it was bound only to detect the denial
-                // and will never be reused — a retry supplies a token, which is a
-                // *different* `RelayChoice` (the token is part of the key) and
-                // binds a fresh endpoint. Leaving it in the map would leak an
-                // endpoint + a permanently-denied relay connection for the
-                // daemon's life, once per token-gated relay on the default path.
-                drop(endpoint);
-                self.evict_endpoint(&choice).await;
-                return Ok(JoinResponse {
-                    join_id: String::new(),
-                    urls: Vec::new(),
-                    addresses: Vec::new(),
-                    warnings: Vec::new(),
-                    needs_relay_token: Some(relay_url),
-                });
-            }
+        {
+            // Evict this endpoint: it was bound only to detect the denial
+            // and will never be reused — a retry supplies a token, which is a
+            // *different* `RelayChoice` (the token is part of the key) and
+            // binds a fresh endpoint. Leaving it in the map would leak an
+            // endpoint + a permanently-denied relay connection for the
+            // daemon's life, once per token-gated relay on the default path.
+            drop(endpoint);
+            self.evict_endpoint(&choice).await;
+            return Ok(JoinResponse {
+                join_id: String::new(),
+                urls: Vec::new(),
+                addresses: Vec::new(),
+                warnings: Vec::new(),
+                needs_relay_token: Some(relay_url),
+            });
         }
 
         let label = if label.is_empty() { "veld" } else { label };
@@ -888,10 +887,10 @@ impl ShareManager {
             // URL would hand the joiner a link whose name resolves to 127.0.0.1
             // and whose port nothing is serving. It is reachable at the raw
             // address, which is what `addresses` already says.
-            if node.is_routed() {
-                if let Some(url) = node.url.clone() {
-                    urls.push(url);
-                }
+            if node.is_routed()
+                && let Some(url) = node.url.clone()
+            {
+                urls.push(url);
             }
             nodes.push(display[idx].clone());
         }

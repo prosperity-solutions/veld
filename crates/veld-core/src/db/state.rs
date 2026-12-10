@@ -124,14 +124,13 @@ pub(super) const LIVE_SET: &str = "('starting','running','stopping')";
 /// runs.environment_id"), not by index name — and `environment_id` appears in
 /// no other unique constraint, so the match is unambiguous.
 fn map_live_conflict(e: rusqlite::Error, env_name: &str) -> DbError {
-    if let rusqlite::Error::SqliteFailure(ref code, ref msg) = e {
-        if code.code == rusqlite::ErrorCode::ConstraintViolation
-            && msg
-                .as_deref()
-                .is_some_and(|m| m.contains("runs.environment_id"))
-        {
-            return DbError::EnvironmentBusy(env_name.to_owned());
-        }
+    if let rusqlite::Error::SqliteFailure(ref code, ref msg) = e
+        && code.code == rusqlite::ErrorCode::ConstraintViolation
+        && msg
+            .as_deref()
+            .is_some_and(|m| m.contains("runs.environment_id"))
+    {
+        return DbError::EnvironmentBusy(env_name.to_owned());
     }
     e.into()
 }
@@ -399,19 +398,19 @@ impl Db {
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(status) = stored {
-            if !parse_run_status(&status).is_live() {
-                // Ended runs are history — never rewritten. Loud enough to
-                // grep: a caller that finalizes first and saves second wrote
-                // nothing (persist node states BEFORE finalizing).
-                tracing::debug!(
-                    run_id = %run.run_id,
-                    run_name = %run.name,
-                    "save_run skipped: run already terminal"
-                );
-                tx.commit()?;
-                return Ok(());
-            }
+        if let Some(status) = stored
+            && !parse_run_status(&status).is_live()
+        {
+            // Ended runs are history — never rewritten. Loud enough to
+            // grep: a caller that finalizes first and saves second wrote
+            // nothing (persist node states BEFORE finalizing).
+            tracing::debug!(
+                run_id = %run.run_id,
+                run_name = %run.name,
+                "save_run skipped: run already terminal"
+            );
+            tx.commit()?;
+            return Ok(());
         }
 
         tx.execute(

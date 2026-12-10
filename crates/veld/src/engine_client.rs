@@ -431,10 +431,12 @@ fn daemon_env(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, Stri
     vars.filter(|(k, _)| daemon_env_passes(k))
         .map(|(k, v)| {
             let path = std::path::Path::new(&v);
-            if PATHS.contains(&k.as_str()) && !v.is_empty() && path.is_relative() {
-                if let Ok(abs) = std::path::absolute(path) {
-                    return (k, abs.to_string_lossy().into_owned());
-                }
+            if PATHS.contains(&k.as_str())
+                && !v.is_empty()
+                && path.is_relative()
+                && let Ok(abs) = std::path::absolute(path)
+            {
+                return (k, abs.to_string_lossy().into_owned());
             }
             (k, v)
         })
@@ -494,10 +496,8 @@ fn daemon_binary(installed: bool) -> std::path::PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("veld-daemon")))
         .filter(|p| p.exists());
-    if !installed {
-        if let Some(s) = sibling {
-            return s;
-        }
+    if !installed && let Some(s) = sibling {
+        return s;
     }
     veld_core::setup::which_self("veld-daemon")
         .ok()

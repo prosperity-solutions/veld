@@ -175,10 +175,10 @@ async fn sample_loop(
                 interval.reset();
             }
         }
-        if let Some(earliest) = last_pass.map(|t| t + MIN_RESAMPLE_GAP) {
-            if earliest > tokio::time::Instant::now() {
-                tokio::time::sleep_until(earliest).await;
-            }
+        if let Some(earliest) = last_pass.map(|t| t + MIN_RESAMPLE_GAP)
+            && earliest > tokio::time::Instant::now()
+        {
+            tokio::time::sleep_until(earliest).await;
         }
         last_pass = Some(tokio::time::Instant::now());
 

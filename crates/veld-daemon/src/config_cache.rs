@@ -206,10 +206,10 @@ fn lookup(path: &Path, clock: impl Fn() -> SystemTime) -> Option<VeldConfig> {
         let mut cache = CACHE.lock().expect("config cache poisoned");
         // Not kept. The entry this lookup found stale goes too — but only that one:
         // a concurrent caller may have put a current entry there since.
-        if let Some(stale) = &known {
-            if cache.get(path).is_some_and(|e| Arc::ptr_eq(e, stale)) {
-                cache.remove(path);
-            }
+        if let Some(stale) = &known
+            && cache.get(path).is_some_and(|e| Arc::ptr_eq(e, stale))
+        {
+            cache.remove(path);
         }
         return config;
     }

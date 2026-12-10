@@ -405,21 +405,21 @@ async fn run(command: Command) {
     // straight answer here instead of an unexplained connection error thirty
     // seconds into a `veld orchestrator start`. See `command_survives_an_update`
     // for the allow-list and why each entry is on it.
-    if !command_survives_an_update(&command) {
-        if let Some(state) = veld_core::update_lock::current() {
-            output::print_error(&state.describe(chrono::Utc::now()), false);
-            eprintln!(
-                "  {}",
-                output::dim(
-                    "Commands that touch the daemon, the helper or the installed binaries are \
+    if !command_survives_an_update(&command)
+        && let Some(state) = veld_core::update_lock::current()
+    {
+        output::print_error(&state.describe(chrono::Utc::now()), false);
+        eprintln!(
+            "  {}",
+            output::dim(
+                "Commands that touch the daemon, the helper or the installed binaries are \
                      unavailable until it finishes. Watch it with `veld self update --status`."
-                )
-            );
-            // EX_TEMPFAIL. "Try again shortly" is exactly what this is, and a
-            // coding agent driving veld needs to be able to tell it apart from
-            // the failures that mean something is wrong.
-            std::process::exit(75);
-        }
+            )
+        );
+        // EX_TEMPFAIL. "Try again shortly" is exactly what this is, and a
+        // coding agent driving veld needs to be able to tell it apart from
+        // the failures that mean something is wrong.
+        std::process::exit(75);
     }
 
     // Check for version mismatches on commands that talk to the daemon/helper.
@@ -437,11 +437,13 @@ async fn run(command: Command) {
     // skips too.
     let is_dev_instance =
         veld_core::instance::daemon_port() != veld_core::instance::DEFAULT_DAEMON_PORT;
-    if needs_version_check && std::env::var("VELD_LIB_DIR").is_err() && !is_dev_instance {
-        if let Err(msg) = commands::version::check_version_mismatch().await {
-            output::print_error(&msg, false);
-            std::process::exit(1);
-        }
+    if needs_version_check
+        && std::env::var("VELD_LIB_DIR").is_err()
+        && !is_dev_instance
+        && let Err(msg) = commands::version::check_version_mismatch().await
+    {
+        output::print_error(&msg, false);
+        std::process::exit(1);
     }
 
     // Housekeeping on the commands a person or an agent runs most: one database
@@ -450,12 +452,10 @@ async fn run(command: Command) {
     //
     // - Auto-GC: trigger background GC if it hasn't run in >30 minutes.
     // - Update check: show a banner if a newer version is available (once per day).
-    if needs_version_check {
-        if let Ok(db) = veld_core::db::Db::open() {
-            maybe_auto_gc(&db);
-            if update_banner_wanted(&command) {
-                maybe_show_update_banner(&db).await;
-            }
+    if needs_version_check && let Ok(db) = veld_core::db::Db::open() {
+        maybe_auto_gc(&db);
+        if update_banner_wanted(&command) {
+            maybe_show_update_banner(&db).await;
         }
     }
 

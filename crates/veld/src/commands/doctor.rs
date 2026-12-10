@@ -105,10 +105,10 @@ struct Check {
 /// The real user's uid — `SUDO_UID` when running under sudo (the services
 /// live in the invoking user's gui domain, not root's), else `id -u`.
 fn current_uid() -> Option<String> {
-    if let Ok(uid) = std::env::var("SUDO_UID") {
-        if !uid.is_empty() {
-            return Some(uid);
-        }
+    if let Ok(uid) = std::env::var("SUDO_UID")
+        && !uid.is_empty()
+    {
+        return Some(uid);
     }
     let out = std::process::Command::new("id").arg("-u").output().ok()?;
     if !out.status.success() {
@@ -965,34 +965,34 @@ impl Diagnostics {
 
         // 9. No stale binaries next to CLI (e.g. ~/.local/bin/veld-daemon
         //    left over from manual testing while lib dir has the real copy)
-        if let Ok(cli_path) = std::env::current_exe() {
-            if let Some(cli_dir) = cli_path.parent() {
-                for name in ["veld-daemon", "veld-helper"] {
-                    let sibling = cli_dir.join(name);
-                    let canonical = lib.join(name);
-                    // Only flag if both exist and they're different files
-                    if sibling.exists() && canonical.exists() && sibling != canonical {
-                        let sib_ver =
-                            query_binary_version(&sibling).unwrap_or_else(|| "unknown".into());
-                        let lib_ver =
-                            query_binary_version(&canonical).unwrap_or_else(|| "unknown".into());
-                        let stale = sib_ver != lib_ver;
-                        self.checks.push(Check {
-                            pass: !stale,
-                            label: if stale {
-                                format!(
-                                    "Stale {} at {} ({}) — lib has {}. Remove with: rm {}",
-                                    name,
-                                    tilde_path(&sibling),
-                                    sib_ver,
-                                    lib_ver,
-                                    tilde_path(&sibling),
-                                )
-                            } else {
-                                format!("No stale {} next to CLI", name)
-                            },
-                        });
-                    }
+        if let Ok(cli_path) = std::env::current_exe()
+            && let Some(cli_dir) = cli_path.parent()
+        {
+            for name in ["veld-daemon", "veld-helper"] {
+                let sibling = cli_dir.join(name);
+                let canonical = lib.join(name);
+                // Only flag if both exist and they're different files
+                if sibling.exists() && canonical.exists() && sibling != canonical {
+                    let sib_ver =
+                        query_binary_version(&sibling).unwrap_or_else(|| "unknown".into());
+                    let lib_ver =
+                        query_binary_version(&canonical).unwrap_or_else(|| "unknown".into());
+                    let stale = sib_ver != lib_ver;
+                    self.checks.push(Check {
+                        pass: !stale,
+                        label: if stale {
+                            format!(
+                                "Stale {} at {} ({}) — lib has {}. Remove with: rm {}",
+                                name,
+                                tilde_path(&sibling),
+                                sib_ver,
+                                lib_ver,
+                                tilde_path(&sibling),
+                            )
+                        } else {
+                            format!("No stale {} next to CLI", name)
+                        },
+                    });
                 }
             }
         }
@@ -2111,10 +2111,10 @@ fn describe_org_key(key: Option<veld_core::signing::PubKey>) -> String {
 }
 
 fn tilde_path(path: &Path) -> String {
-    if let Some(home) = dirs::home_dir() {
-        if let Ok(suffix) = path.strip_prefix(&home) {
-            return format!("~/{}", suffix.display());
-        }
+    if let Some(home) = dirs::home_dir()
+        && let Ok(suffix) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", suffix.display());
     }
     path.display().to_string()
 }
@@ -2490,33 +2490,33 @@ fn check_backups() -> Check {
 /// Check daemon status via launchctl (macOS) or socket existence.
 async fn check_daemon_status() -> String {
     // Try launchctl on macOS
-    if cfg!(target_os = "macos") {
-        if let Ok(out) = Command::new("launchctl").arg("list").output() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            for line in stdout.lines() {
-                if line.contains("veld.daemon") || line.contains("veld-daemon") {
-                    // Format: PID\tStatus\tLabel
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    if let Some(pid_str) = parts.first() {
-                        if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                            return format!("running (pid {pid})");
-                        }
-                    }
-                    return "loaded (not running)".to_string();
+    if cfg!(target_os = "macos")
+        && let Ok(out) = Command::new("launchctl").arg("list").output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if line.contains("veld.daemon") || line.contains("veld-daemon") {
+                // Format: PID\tStatus\tLabel
+                let parts: Vec<&str> = line.split('\t').collect();
+                if let Some(pid_str) = parts.first()
+                    && let Ok(pid) = pid_str.trim().parse::<u32>()
+                {
+                    return format!("running (pid {pid})");
                 }
+                return "loaded (not running)".to_string();
             }
         }
     }
 
     // Try daemon socket
     let daemon_sock = Some(veld_core::instance::daemon_socket());
-    if let Some(ref sock) = daemon_sock {
-        if sock.exists() {
-            if tokio::net::UnixStream::connect(sock).await.is_ok() {
-                return "running".to_string();
-            }
-            return "socket exists (not responding)".to_string();
+    if let Some(ref sock) = daemon_sock
+        && sock.exists()
+    {
+        if tokio::net::UnixStream::connect(sock).await.is_ok() {
+            return "running".to_string();
         }
+        return "socket exists (not responding)".to_string();
     }
 
     "not running".to_string()
@@ -2568,16 +2568,14 @@ fn check_ca_status() -> String {
 
     if cfg!(target_os = "macos") {
         // Try verify-cert if the file is readable.
-        if ca_cert.exists() {
-            if let Ok(out) = Command::new("security")
+        if ca_cert.exists()
+            && let Ok(out) = Command::new("security")
                 .args(["verify-cert", "-c"])
                 .arg(&ca_cert)
                 .output()
-            {
-                if out.status.success() {
-                    return "trusted (login keychain)".to_string();
-                }
-            }
+            && out.status.success()
+        {
+            return "trusted (login keychain)".to_string();
         }
 
         // Check the keychain directly by certificate name. This works even when

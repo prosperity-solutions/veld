@@ -4042,10 +4042,10 @@ fn paste_dir() -> Option<PathBuf> {
     // directory is shared by every daemon on the machine — including a dev build
     // and the test suite, which would otherwise create and *prune* the
     // developer's own `~/.veld/pastes`.
-    if let Ok(dir) = std::env::var("VELD_PASTE_DIR") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
+    if let Ok(dir) = std::env::var("VELD_PASTE_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
     }
     dirs::home_dir().map(|h| h.join(".veld").join("pastes"))
 }
@@ -5986,10 +5986,10 @@ async fn serve_socket(socket: WebSocket, session: Arc<Session>, size: PtySize, r
                             Err(broadcast::error::TryRecvError::Lagged(n)) => (None, Some(n)),
                             Err(_) => break,
                         };
-                        if let Some(bytes) = bytes {
-                            if ws_tx.send(Message::Binary(bytes)).await.is_err() {
-                                break;
-                            }
+                        if let Some(bytes) = bytes
+                            && ws_tx.send(Message::Binary(bytes)).await.is_err()
+                        {
+                            break;
                         }
                         if let Some(n) = lagged {
                             warn!(session = %session.id, dropped = n, "terminal client fell behind");
@@ -9473,10 +9473,10 @@ mod tests {
 
             let deadline = Instant::now() + STEP_TIMEOUT;
             let pid: i32 = loop {
-                if let Ok(s) = std::fs::read_to_string(&pidfile) {
-                    if let Ok(p) = s.trim().parse() {
-                        break p;
-                    }
+                if let Ok(s) = std::fs::read_to_string(&pidfile)
+                    && let Ok(p) = s.trim().parse()
+                {
+                    break p;
                 }
                 assert!(Instant::now() < deadline, "background job never started");
                 tokio::time::sleep(Duration::from_millis(50)).await;

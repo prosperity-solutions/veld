@@ -272,20 +272,20 @@ impl Registry {
         // — the ack below reports what is actually enforced.
         {
             let regs = self.regs.lock().await;
-            if let Some(reg) = regs.get(&id) {
-                if reg.conn.close_reason().is_none() {
-                    if access.map(|p| p.password.as_deref()) != Some(reg.password.as_deref())
-                        && !(access.is_none() && reg.password.is_none())
-                    {
-                        warn!(
-                            id = %reg.id,
-                            "heartbeat presented a different access policy; keeping the \
-                             registered one (rotate by re-sharing)"
-                        );
-                    }
-                    reg.refresh(self.lease);
-                    return Ok(self.info(reg));
+            if let Some(reg) = regs.get(&id)
+                && reg.conn.close_reason().is_none()
+            {
+                if access.map(|p| p.password.as_deref()) != Some(reg.password.as_deref())
+                    && !(access.is_none() && reg.password.is_none())
+                {
+                    warn!(
+                        id = %reg.id,
+                        "heartbeat presented a different access policy; keeping the \
+                         registered one (rotate by re-sharing)"
+                    );
                 }
+                reg.refresh(self.lease);
+                return Ok(self.info(reg));
             }
         }
         // Stale entry (tunnel died between sweeps): drop it (releasing its
@@ -334,16 +334,15 @@ impl Registry {
         // Distinguish "relay rejected our token" from "host unreachable" up
         // front (a probe endpoint bound only to discover the denial must not
         // leak).
-        if matches!(choice, RelayChoice::Custom(_)) {
-            if let RelayAuth::Denied(relay_url) =
+        if matches!(choice, RelayChoice::Custom(_))
+            && let RelayAuth::Denied(relay_url) =
                 relay_auth_status(&endpoint, RELAY_AUTH_TIMEOUT).await
-            {
-                self.release_endpoint(&choice).await;
-                bail!(
-                    "relay {relay_url} denied the gateway's authentication — the relay token \
+        {
+            self.release_endpoint(&choice).await;
+            bail!(
+                "relay {relay_url} denied the gateway's authentication — the relay token \
                      configured on the gateway is missing or wrong"
-                );
-            }
+            );
         }
 
         let label = format!("gateway {}", self.domain);

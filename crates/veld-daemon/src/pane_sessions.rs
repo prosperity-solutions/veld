@@ -393,10 +393,10 @@ async fn evaluate(
     // here and is then answered from the run the first one made, instead of
     // forking a second copy of the project's script.
     let mut guard = cell.lock().await;
-    if let Some((at, view)) = guard.as_ref() {
-        if at.elapsed() < SESSIONS_FLOOR {
-            return mine(view.clone(), pane, picker);
-        }
+    if let Some((at, view)) = guard.as_ref()
+        && at.elapsed() < SESSIONS_FLOOR
+    {
+        return mine(view.clone(), pane, picker);
     }
     // Stamped before the run, not after, so the floor measures from when the
     // work started — the reasoning `extensions::evaluate` spells out.

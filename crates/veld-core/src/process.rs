@@ -361,10 +361,10 @@ async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
                 }
             }
         }
-        if !batch.is_empty() {
-            if let Some(ref s) = sink {
-                s(&batch);
-            }
+        if !batch.is_empty()
+            && let Some(ref s) = sink
+        {
+            s(&batch);
         }
     }
 
@@ -373,10 +373,10 @@ async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
     if !pending.is_empty() {
         let mut batch = Vec::new();
         take_line(&mut pending, &mut batch);
-        if !batch.is_empty() {
-            if let Some(ref s) = sink {
-                s(&batch);
-            }
+        if !batch.is_empty()
+            && let Some(ref s) = sink
+        {
+            s(&batch);
         }
     }
 }
@@ -793,14 +793,14 @@ async fn emit_step_line<W: tokio::io::AsyncWrite + Unpin>(
 ) {
     use tokio::io::AsyncWriteExt;
 
-    if let Some(tx) = outputs {
-        if let Some(kv) = line.strip_prefix("VELD_OUTPUT ") {
-            if let Some((key, value)) = kv.split_once('=') {
-                let _ = tx.send((key.trim().to_owned(), value.trim().to_owned()));
-            }
-            // Control line — never echoed or logged.
-            return;
+    if let Some(tx) = outputs
+        && let Some(kv) = line.strip_prefix("VELD_OUTPUT ")
+    {
+        if let Some((key, value)) = kv.split_once('=') {
+            let _ = tx.send((key.trim().to_owned(), value.trim().to_owned()));
         }
+        // Control line — never echoed or logged.
+        return;
     }
 
     let _ = terminal.write_all(line.as_bytes()).await;
@@ -1403,13 +1403,13 @@ pub async fn kill_process(pid: u32) -> Result<(), ProcessError> {
     if let Err(e) = group_kill_result {
         if e == nix::errno::Errno::ESRCH {
             // Try individual PID — process might already be gone.
-            if let Err(e2) = kill(nix_pid, Signal::SIGTERM) {
-                if e2 != nix::errno::Errno::ESRCH {
-                    return Err(ProcessError::SignalFailed {
-                        pid,
-                        source: std::io::Error::from_raw_os_error(e2 as i32),
-                    });
-                }
+            if let Err(e2) = kill(nix_pid, Signal::SIGTERM)
+                && e2 != nix::errno::Errno::ESRCH
+            {
+                return Err(ProcessError::SignalFailed {
+                    pid,
+                    source: std::io::Error::from_raw_os_error(e2 as i32),
+                });
             }
         } else {
             return Err(ProcessError::SignalFailed {
@@ -1433,15 +1433,14 @@ pub async fn kill_process(pid: u32) -> Result<(), ProcessError> {
 
     // SIGKILL the group, then fall back to the individual PID.
     tracing::warn!(pid, "process did not exit after SIGTERM, sending SIGKILL");
-    if kill(nix_pgid, Signal::SIGKILL).is_err() {
-        if let Err(e) = kill(nix_pid, Signal::SIGKILL) {
-            if e != nix::errno::Errno::ESRCH {
-                return Err(ProcessError::SignalFailed {
-                    pid,
-                    source: std::io::Error::from_raw_os_error(e as i32),
-                });
-            }
-        }
+    if kill(nix_pgid, Signal::SIGKILL).is_err()
+        && let Err(e) = kill(nix_pid, Signal::SIGKILL)
+        && e != nix::errno::Errno::ESRCH
+    {
+        return Err(ProcessError::SignalFailed {
+            pid,
+            source: std::io::Error::from_raw_os_error(e as i32),
+        });
     }
 
     Ok(())

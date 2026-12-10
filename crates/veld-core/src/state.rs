@@ -344,11 +344,11 @@ impl NodeState {
     /// Encrypt sensitive output values in-place for storage at rest.
     pub fn encrypt_sensitive_outputs(&mut self) {
         for key in &self.sensitive_keys {
-            if let Some(value) = self.outputs.get(key) {
-                if !crate::sensitive::is_encrypted(value) {
-                    let encrypted = crate::sensitive::encrypt_value(value);
-                    self.outputs.insert(key.clone(), encrypted);
-                }
+            if let Some(value) = self.outputs.get(key)
+                && !crate::sensitive::is_encrypted(value)
+            {
+                let encrypted = crate::sensitive::encrypt_value(value);
+                self.outputs.insert(key.clone(), encrypted);
             }
         }
     }
@@ -356,11 +356,11 @@ impl NodeState {
     /// Decrypt sensitive output values in-place after loading from storage.
     pub fn decrypt_sensitive_outputs(&mut self) {
         for key in &self.sensitive_keys {
-            if let Some(value) = self.outputs.get(key) {
-                if crate::sensitive::is_encrypted(value) {
-                    let decrypted = crate::sensitive::decrypt_value(value);
-                    self.outputs.insert(key.clone(), decrypted);
-                }
+            if let Some(value) = self.outputs.get(key)
+                && crate::sensitive::is_encrypted(value)
+            {
+                let decrypted = crate::sensitive::decrypt_value(value);
+                self.outputs.insert(key.clone(), decrypted);
             }
         }
     }

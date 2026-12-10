@@ -1528,10 +1528,10 @@ pub fn write_helper_service_definition(
     // `helper_store::sync_parent_dir` for the crash this orders against. It
     // matters most here: this is the rename that must NOT survive one whose
     // partner (the store binary) did not.
-    if let Some(dir) = path.parent() {
-        if let Ok(handle) = std::fs::File::open(dir) {
-            let _ = handle.sync_all();
-        }
+    if let Some(dir) = path.parent()
+        && let Ok(handle) = std::fs::File::open(dir)
+    {
+        let _ = handle.sync_all();
     }
     Ok(path)
 }
@@ -3244,25 +3244,25 @@ pub async fn uninstall() -> Result<(), anyhow::Error> {
     // after promising to remove everything. The preference itself goes with the
     // rest of `~/.veld` further down, which is right: `veld self uninstall` is not an
     // opt-out, it is a removal, and a later re-install deserves to ask again.
-    if std::env::consts::OS == "macos" {
-        if let Some((path, _)) = desktop_app_status() {
-            // Through `remove_desktop_app`, which quits the app first. This used
-            // to be a bare `remove_dir_all`, and macOS unlinks a bundle out from
-            // under a live process quite happily — so uninstalling with the app
-            // open left an Electron app whose own resources had gone, i.e. a
-            // crash rather than an uninstall. Still best-effort: `/Applications`
-            // is group-writable by `admin`, so an admin user succeeds without
-            // sudo and anyone else keeps an app they can drag to the trash, which
-            // is not worth failing an uninstall over.
-            match remove_desktop_app(&path).await {
-                // stderr, like every other human status line here: stdout is
-                // reserved for machine-readable output (AGENTS.md).
-                Ok(()) => eprintln!("Removed {}", path.display()),
-                Err(e) => eprintln!(
-                    "Could not remove {} ({e:#}). Drag it to the Trash to finish.",
-                    path.display()
-                ),
-            }
+    if std::env::consts::OS == "macos"
+        && let Some((path, _)) = desktop_app_status()
+    {
+        // Through `remove_desktop_app`, which quits the app first. This used
+        // to be a bare `remove_dir_all`, and macOS unlinks a bundle out from
+        // under a live process quite happily — so uninstalling with the app
+        // open left an Electron app whose own resources had gone, i.e. a
+        // crash rather than an uninstall. Still best-effort: `/Applications`
+        // is group-writable by `admin`, so an admin user succeeds without
+        // sudo and anyone else keeps an app they can drag to the trash, which
+        // is not worth failing an uninstall over.
+        match remove_desktop_app(&path).await {
+            // stderr, like every other human status line here: stdout is
+            // reserved for machine-readable output (AGENTS.md).
+            Ok(()) => eprintln!("Removed {}", path.display()),
+            Err(e) => eprintln!(
+                "Could not remove {} ({e:#}). Drag it to the Trash to finish.",
+                path.display()
+            ),
         }
     }
 
@@ -3277,10 +3277,10 @@ pub async fn uninstall() -> Result<(), anyhow::Error> {
             .map(|h| h.join(".local").join("lib").join("veld"))
             .unwrap_or_default(),
     ] {
-        if lib_dir.exists() {
-            if let Err(e) = std::fs::remove_dir_all(lib_dir) {
-                tracing::warn!(path = %lib_dir.display(), error = %e, "failed to remove lib dir");
-            }
+        if lib_dir.exists()
+            && let Err(e) = std::fs::remove_dir_all(lib_dir)
+        {
+            tracing::warn!(path = %lib_dir.display(), error = %e, "failed to remove lib dir");
         }
     }
 
@@ -3294,13 +3294,13 @@ pub async fn uninstall() -> Result<(), anyhow::Error> {
     // root-owned binary and its signature forever, and a user with no veld left
     // would have no supported way to delete them.
     let helper_dir = crate::paths::privileged_helper_dir();
-    if helper_dir.exists() {
-        if let Err(e) = std::fs::remove_dir_all(&helper_dir) {
-            tracing::warn!(
-                path = %helper_dir.display(), error = %e,
-                "failed to remove the privileged helper directory"
-            );
-        }
+    if helper_dir.exists()
+        && let Err(e) = std::fs::remove_dir_all(&helper_dir)
+    {
+        tracing::warn!(
+            path = %helper_dir.display(), error = %e,
+            "failed to remove the privileged helper directory"
+        );
     }
 
     // Remove the privileged helper's keep-awake ownership marker.
@@ -3313,13 +3313,13 @@ pub async fn uninstall() -> Result<(), anyhow::Error> {
     // helper that died without running that path, and leaving its marker behind
     // would strand a claim on a machine that no longer has a veld to honour it.
     let sleep_marker_dir = crate::paths::sleep_marker_dir();
-    if sleep_marker_dir.exists() {
-        if let Err(e) = std::fs::remove_dir_all(&sleep_marker_dir) {
-            tracing::warn!(
-                path = %sleep_marker_dir.display(), error = %e,
-                "failed to remove the keep-awake marker dir"
-            );
-        }
+    if sleep_marker_dir.exists()
+        && let Err(e) = std::fs::remove_dir_all(&sleep_marker_dir)
+    {
+        tracing::warn!(
+            path = %sleep_marker_dir.display(), error = %e,
+            "failed to remove the keep-awake marker dir"
+        );
     }
 
     // Remove helper sockets (both system and user).
@@ -3339,10 +3339,10 @@ pub async fn uninstall() -> Result<(), anyhow::Error> {
         // grace expired. Best-effort by design: a holder that has already gone is
         // a connection refused, which is the normal case.
         hang_up_terminal_holders(&veld_dir);
-        if veld_dir.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&veld_dir) {
-                tracing::warn!(path = %veld_dir.display(), error = %e, "failed to remove .veld dir");
-            }
+        if veld_dir.exists()
+            && let Err(e) = std::fs::remove_dir_all(&veld_dir)
+        {
+            tracing::warn!(path = %veld_dir.display(), error = %e, "failed to remove .veld dir");
         }
     }
 
@@ -3371,10 +3371,10 @@ pub async fn uninstall() -> Result<(), anyhow::Error> {
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".local").join("share"))
             .join("veld");
-        if veld_data.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&veld_data) {
-                tracing::warn!(path = %veld_data.display(), error = %e, "failed to remove data dir");
-            }
+        if veld_data.exists()
+            && let Err(e) = std::fs::remove_dir_all(&veld_data)
+        {
+            tracing::warn!(path = %veld_data.display(), error = %e, "failed to remove data dir");
         }
 
         // The default backup directory is a **sibling** of the data directory, not
@@ -3394,10 +3394,10 @@ pub async fn uninstall() -> Result<(), anyhow::Error> {
         // "the default backup folder" for that reason — `veld self uninstall`'s warning
         // and the README's Storage section both do.
         let backups = veld_data.with_file_name("veld-backups");
-        if backups.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&backups) {
-                tracing::warn!(path = %backups.display(), error = %e, "failed to remove backup dir");
-            }
+        if backups.exists()
+            && let Err(e) = std::fs::remove_dir_all(&backups)
+        {
+            tracing::warn!(path = %backups.display(), error = %e, "failed to remove backup dir");
         }
     }
 
@@ -3552,30 +3552,24 @@ fn resolve_real_user_home() -> Option<PathBuf> {
 /// real root install, so fail loudly with the fix rather than write a plist
 /// that silently bricks the CLI.
 fn resolve_real_uid() -> Result<u32, anyhow::Error> {
-    if let Ok(uid) = std::env::var("SUDO_UID") {
-        if !uid.is_empty() {
-            if let Ok(u) = uid.parse::<u32>() {
-                return Ok(u);
-            }
-        }
+    if let Ok(uid) = std::env::var("SUDO_UID")
+        && !uid.is_empty()
+        && let Ok(u) = uid.parse::<u32>()
+    {
+        return Ok(u);
     }
     // A root shell entered via `sudo su`/`sudo -i` keeps SUDO_USER but drops
     // SUDO_UID, so resolve the name before falling back to the effective uid.
-    if let Ok(user) = std::env::var("SUDO_USER") {
-        if !user.is_empty() {
-            if let Ok(out) = std::process::Command::new("id")
-                .args(["-u", &user])
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(u) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
-                        if u != 0 {
-                            return Ok(u);
-                        }
-                    }
-                }
-            }
-        }
+    if let Ok(user) = std::env::var("SUDO_USER")
+        && !user.is_empty()
+        && let Ok(out) = std::process::Command::new("id")
+            .args(["-u", &user])
+            .output()
+        && out.status.success()
+        && let Ok(u) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>()
+        && u != 0
+    {
+        return Ok(u);
     }
     let out = std::process::Command::new("id")
         .arg("-u")

@@ -322,20 +322,20 @@ fn build_upstream_request(
         HeaderValue::from_str(origin_hostname)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid origin hostname"))?,
     );
-    if parts.headers.contains_key(header::ORIGIN) {
-        if let Ok(v) = HeaderValue::from_str(origin) {
-            headers.insert(header::ORIGIN, v);
-        }
+    if parts.headers.contains_key(header::ORIGIN)
+        && let Ok(v) = HeaderValue::from_str(origin)
+    {
+        headers.insert(header::ORIGIN, v);
     }
     if let Some(referer) = parts.headers.get(header::REFERER) {
         // Swap the scheme://authority prefix (the public URL) for the origin's,
         // preserving the path so a framework that inspects Referer's path still
         // sees it. If it doesn't parse as our public URL, drop it rather than
         // forward a public-host Referer that contradicts the rewritten Host.
-        if let Some(rewritten) = rewrite_referer(referer.to_str().ok(), public_host, origin) {
-            if let Ok(v) = HeaderValue::from_str(&rewritten) {
-                headers.insert(header::REFERER, v);
-            }
+        if let Some(rewritten) = rewrite_referer(referer.to_str().ok(), public_host, origin)
+            && let Ok(v) = HeaderValue::from_str(&rewritten)
+        {
+            headers.insert(header::REFERER, v);
         }
     }
 
@@ -351,10 +351,10 @@ fn build_upstream_request(
         headers.insert("x-forwarded-host", v);
     }
     headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-    if let Some(ip) = client_ip {
-        if let Ok(v) = HeaderValue::from_str(ip) {
-            headers.insert("x-forwarded-for", v);
-        }
+    if let Some(ip) = client_ip
+        && let Ok(v) = HeaderValue::from_str(ip)
+    {
+        headers.insert("x-forwarded-for", v);
     }
 
     // User-configured header rules, applied last so they win over the rewrites
@@ -514,12 +514,11 @@ fn rewrite_response_headers(
         HeaderValue::from_static("no-referrer"),
     );
 
-    if let Some(location) = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()) {
-        if let Some(rewritten) = rewrite_absolute_url(location, nodes, domain) {
-            if let Ok(v) = HeaderValue::from_str(&rewritten) {
-                headers.insert(header::LOCATION, v);
-            }
-        }
+    if let Some(location) = headers.get(header::LOCATION).and_then(|v| v.to_str().ok())
+        && let Some(rewritten) = rewrite_absolute_url(location, nodes, domain)
+        && let Ok(v) = HeaderValue::from_str(&rewritten)
+    {
+        headers.insert(header::LOCATION, v);
     }
 
     // Access-Control-Allow-Origin: per-node slugs make an app-slug → api-slug
@@ -530,12 +529,10 @@ fn rewrite_response_headers(
     if let Some(acao) = headers
         .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
         .and_then(|v| v.to_str().ok())
+        && let Some(rewritten) = rewrite_origin_value(acao, nodes, domain)
+        && let Ok(v) = HeaderValue::from_str(&rewritten)
     {
-        if let Some(rewritten) = rewrite_origin_value(acao, nodes, domain) {
-            if let Ok(v) = HeaderValue::from_str(&rewritten) {
-                headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
-            }
-        }
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
     }
 
     // Set-Cookie: a Domain attribute scoped to an origin hostname would make

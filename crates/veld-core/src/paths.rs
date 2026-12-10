@@ -12,10 +12,10 @@ pub fn lib_dir() -> PathBuf {
     }
     // Prefer user-local directory (new default).
     let user_dir = dirs::home_dir().map(|h| h.join(".local").join("lib").join("veld"));
-    if let Some(ref ud) = user_dir {
-        if ud.exists() {
-            return ud.clone();
-        }
+    if let Some(ref ud) = user_dir
+        && ud.exists()
+    {
+        return ud.clone();
     }
     // Fall back to system directory for existing installs.
     let system_dir = PathBuf::from("/usr/local/lib/veld");
@@ -117,10 +117,8 @@ pub fn cli_candidates(exe_dir: &Path) -> Vec<PathBuf> {
             .parent()
             .and_then(Path::file_name)
             .is_some_and(|n| n == "lib");
-    if in_lib_veld {
-        if let Some(prefix) = exe_dir.parent().and_then(Path::parent) {
-            out.push(prefix.join("bin").join("veld"));
-        }
+    if in_lib_veld && let Some(prefix) = exe_dir.parent().and_then(Path::parent) {
+        out.push(prefix.join("bin").join("veld"));
     }
     out
 }

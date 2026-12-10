@@ -1515,13 +1515,13 @@ impl Registry {
         // A terminal moved out to a detached window lives only there: no main
         // window's layout names it, so a main window would land on nothing. That
         // window shows no worktree to switch, so it is only raised.
-        if let Some(session) = &session_id {
-            if let Some(detached) = self.clients.values().find(|c| {
+        if let Some(session) = &session_id
+            && let Some(detached) = self.clients.values().find(|c| {
                 !c.main && c.info.kind == ClientKind::Electron && c.keeps.contains(session)
-            }) {
-                detached.tx.send(ServerMsg::Focus).ok()?;
-                return Some(ClientKind::Electron);
-            }
+            })
+        {
+            detached.tx.send(ServerMsg::Focus).ok()?;
+            return Some(ClientKind::Electron);
         }
         // The window *showing* it — its claim — and not [`Self::showing`]'s
         // fallback to a client with its panes mounted in the background: a browser

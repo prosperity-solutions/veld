@@ -157,10 +157,10 @@ async fn wait_for_health(instance: &Instance) {
     let url = format!("{}/api/health", instance.base());
     let deadline = Instant::now() + BOOT_TIMEOUT;
     loop {
-        if let Ok(res) = client.get(&url).send().await {
-            if res.status().is_success() {
-                return;
-            }
+        if let Ok(res) = client.get(&url).send().await
+            && res.status().is_success()
+        {
+            return;
         }
         assert!(Instant::now() < deadline, "daemon never became healthy");
         tokio::time::sleep(Duration::from_millis(50)).await;

@@ -1164,10 +1164,10 @@ fn get_logs_blocking(
     }
 
     for ns in run_state.nodes.values() {
-        if let Some(ref filter) = q.node {
-            if ns.node_name != *filter {
-                continue;
-            }
+        if let Some(ref filter) = q.node
+            && ns.node_name != *filter
+        {
+            continue;
         }
 
         if include_server {
@@ -1411,10 +1411,10 @@ async fn run_action(
     if !is_safe_identifier(&body.action) {
         return StatusCode::BAD_REQUEST;
     }
-    if let Some(ref node) = body.node {
-        if !is_safe_identifier(node) {
-            return StatusCode::BAD_REQUEST;
-        }
+    if let Some(ref node) = body.node
+        && !is_safe_identifier(node)
+    {
+        return StatusCode::BAD_REQUEST;
     }
 
     let registry = match open_db().and_then(|db| {
