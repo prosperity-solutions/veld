@@ -1173,14 +1173,14 @@ jobs:
       - uses: taiki-e/install-action@7f4eb899022d8fe70b20c4f3de697aa85c309026
         with:
           tool: cargo-audit@0.22.2
-      # Two RUSTSEC advisories are deliberately --ignore'd: both are quick-xml
-      # (unbounded namespace allocation + quadratic duplicate-attribute check),
-      # reached only via iroh's netwatch -> netdev -> plist chain, and clearing
-      # them needs an iroh bump (tracked as follow-up, not this change).
-      # Everything else must stay clean — a newly-disclosed advisory fails the
-      # build, which is the point of a gate.
+      # No --ignore: the tree must be clean. A newly-disclosed advisory fails
+      # the build, which is the point of a gate. Fix it by upgrading. When the
+      # fix sits in a transitive dependency, run a full `cargo update` (or `-p`
+      # on the whole crate family): `cargo update -p iroh` alone cannot move
+      # iroh past a release whose sibling crates (iroh-relay, iroh-dns, ...)
+      # must move in lockstep, and stops at the last patch that needs none.
       - name: cargo audit (gate)
-        run: cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
+        run: cargo audit
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'

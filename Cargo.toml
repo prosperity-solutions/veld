@@ -16,7 +16,7 @@ resolver = "2"
 version = "16.89.3"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.91"
 # Distributed as prebuilt binaries, not crates.io packages. Marking the
 # workspace unpublished also keeps our own crates out of the cargo-about
 # THIRD-PARTY-LICENSES.md (see about.toml `private.ignore`).
@@ -27,7 +27,7 @@ veld-core = { path = "crates/veld-core" }
 veld-engine = { path = "crates/veld-engine" }
 veld-share = { path = "crates/veld-share" }
 veld-stats = { path = "crates/veld-stats" }
-iroh = "1"
+iroh = "1.6"
 iroh-tickets = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -54,7 +54,7 @@ reqwest = { version = "0.12", features = ["rustls-tls", "json"], default-feature
 # enabled feature turns on, so they are recorded but never compiled or linked.
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 sha2 = "0.10"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 base64 = "0.22"
 petname = "2"
 indicatif = "0.17"

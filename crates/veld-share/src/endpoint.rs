@@ -317,14 +317,17 @@ pub enum RelayAuth {
 /// auth* (as opposed to being unreachable or failing some other way).
 ///
 /// iroh surfaces this as `iroh_relay`'s `Error::ServerDeniedAuth`, whose Display
-/// is `"The relay denied our authentication (<reason>)"` (iroh-relay 1.0.1
-/// `protos/handshake.rs:159`). `<reason>` is `"not authorized"` only by default
+/// is `"The relay denied our authentication (<reason>)"` (iroh-relay 1.6.0
+/// `protos/handshake.rs:162`). `<reason>` is `"not authorized"` only by default
 /// (when the relay's `AccessControl` denies with `reason: None`,
-/// `handshake.rs:543`); a relay that denies with a *custom* reason would not
+/// `handshake.rs:624`); a relay that denies with a *custom* reason would not
 /// contain "not authorized". So match the reason-independent wrapper, and keep
-/// "not authorized" as a belt-and-braces fallback. Pinned to iroh 1.0.1; an
-/// upgrade that rewords this must update the string here (guarded by
-/// `is_relay_auth_denial_*` tests).
+/// "not authorized" as a belt-and-braces fallback. Only the wrapper (:162) is
+/// client-side and pinned by our lockfile; the reason (:624) is built by the
+/// relay, so it follows whatever iroh-relay the relay operator runs.
+/// `detects_relay_auth_denial_regardless_of_reason` feeds hand-written copies
+/// of that wording, so it cannot see an upstream rewording: an iroh upgrade
+/// must re-read the two lines cited above and update the string here.
 pub fn is_relay_auth_denial(err: &str) -> bool {
     let e = err.to_lowercase();
     e.contains("denied our authentication") || e.contains("not authorized")
@@ -525,13 +528,13 @@ pub async fn resolve_embedded_tokens<'a>(
         let entry = entries
             .iter()
             .find(|e| e.url.parse::<RelayUrl>().ok().as_ref() == Some(u));
-        if let Some(entry) = entry {
-            if let Some(src) = &entry.token {
-                let token = resolve_secret(src)
-                    .await
-                    .with_context(|| format!("resolving relay auth token for {}", entry.url))?;
-                out.insert(u.to_string(), token);
-            }
+        if let Some(entry) = entry
+            && let Some(src) = &entry.token
+        {
+            let token = resolve_secret(src)
+                .await
+                .with_context(|| format!("resolving relay auth token for {}", entry.url))?;
+            out.insert(u.to_string(), token);
         }
     }
     Ok(out)
@@ -675,9 +678,10 @@ async fn run_token_command(cmd: &CommandSpec, user_path: &str) -> Result<String>
 mod tests {
     use super::*;
 
-    // Pins the relay auth-denial detection to iroh 1.0.1's error wording. If an
-    // iroh upgrade rewords `ServerDeniedAuth`'s Display, this fails loudly rather
-    // than silently routing every token-gated join to "unreachable".
+    // Pins the relay auth-denial detection to iroh-relay 1.6.0's error wording,
+    // copied by hand: it guards our matcher, not iroh. An iroh upgrade that
+    // rewords `ServerDeniedAuth`'s Display will not fail this test — re-check
+    // the source lines cited on `is_relay_auth_denial` when bumping iroh.
     #[test]
     fn detects_relay_auth_denial_regardless_of_reason() {
         // Default deny reason (relay's AccessControl returns `reason: None`).
