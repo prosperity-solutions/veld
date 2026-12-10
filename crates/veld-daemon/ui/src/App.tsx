@@ -3774,6 +3774,11 @@ function AppInner(props: {
     // `veld.json` — a branch that removes the pane, or that lands on a
     // machine missing its `requires_bin`, must not leave the prompt
     // waiting for a pane nothing will open.
+    //
+    // Anything already waiting under this id is a deleted checkout's whose id
+    // SQLite has handed on (`worktrees.id` is a reusable rowid): it is not
+    // this one's, whatever this create asks for.
+    pendingAgentRef.current.delete(created.id);
     if (agent !== undefined && prompt !== undefined) {
       const spec = created.ide.panes.find((p) => p.id === agent);
       if (created.outfit?.error || created.git_cow?.post_checkout_error) {
@@ -3788,6 +3793,7 @@ function AppInner(props: {
           prompt,
           attachments: attachments ?? [],
           repoRoot: entry.repoRoot,
+          path: created.path,
         });
       } else {
         // The checkout is made and is perfectly usable; only the agent
@@ -3983,12 +3989,12 @@ function AppInner(props: {
   // never came back. Waiting out the closing dialog's exit transition also lets
   // a dialog of the same kind mount afresh, on its restored fields — which is
   // why `REOPEN_AFTER_CLOSE_MS` must stay longer than the modal's exit.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `reopenTick` is the "look again" signal, read through the queue it counts
   //
   // What's new and the start-config modal are not `dialog`s but are in the
   // way all the same, so they hold the queue too; the timer's own check looks
   // for any modal at all, whatever state opened it.
   const otherModalUp = promotions.open !== null || startConfigOpen;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `reopenTick` is the "look again" signal, read through the queue it counts
   useEffect(() => {
     if (dialog.kind !== DIALOG_NONE || otherModalUp) return;
     if (!reopenQueue.current.some((r) => r.repoRoot === activeRepoRoot)) return;
@@ -4455,7 +4461,14 @@ function AppInner(props: {
   const pendingAgentRef = useRef(
     new Map<
       number,
-      { spec: PaneSpec; prompt: string; attachments: QueuedFile[]; repoRoot: string }
+      {
+        spec: PaneSpec;
+        prompt: string;
+        attachments: QueuedFile[];
+        repoRoot: string;
+        /** The checkout it was made for: see the seed effect's check. */
+        path: string;
+      }
     >(),
   );
   const [layouts, setLayouts] = useState<Record<number, PaneLayout>>(() =>
@@ -4566,6 +4579,17 @@ function AppInner(props: {
     }
     // The agent pane the create dialog asked for, if this is that worktree.
     // Read once, here, so every branch below agrees about whether there is one.
+    //
+    // Only if the checkout is still the one it was made for. The agent waits
+    // until the worktree is first opened, so the checkout may be deleted
+    // first and its id (a reusable SQLite rowid) handed to a new one — from
+    // the CLI or an agent, which no create here clears it for. That one must
+    // not open on somebody else's prompt.
+    const pending = pendingAgentRef.current.get(id);
+    const listedAs = allWorktreesRef.current.find((w) => w.id === id);
+    if (pending && listedAs && listedAs.path !== pending.path) {
+      pendingAgentRef.current.delete(id);
+    }
     const wanted = pendingAgentRef.current.get(id) ?? null;
     // Through the ref, not `layouts`: this effect is keyed on the selection
     // alone, so the render's `layouts` can be a commit behind a layout that has

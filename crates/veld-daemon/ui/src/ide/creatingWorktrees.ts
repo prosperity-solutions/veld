@@ -32,6 +32,7 @@
  */
 
 import type { CreatePhase, CreateWorktreeSource } from "../api";
+import { MAX_DRAFT_CHARS } from "./promptDraft";
 
 /** One create in flight, as the rail and the next dialog need to know it. */
 export interface CreatingWorktree {
@@ -134,9 +135,22 @@ export function draftForNewDialog(
 ): string {
   if (stored.trim() === "") return stored;
   for (const c of onItsWay) {
-    if (c.repoRoot === repoRoot && c.prompt === stored) return "";
+    if (c.repoRoot === repoRoot && isDraftOf(stored, c.prompt)) return "";
   }
   return stored;
+}
+
+/**
+ * Whether a stored draft is the prompt that was sent from it. Not plain
+ * equality: the dialog stores the field as typed (a trailing newline and all,
+ * capped by `ide/promptDraft.ts`) but sends it trimmed. A draft the cap cut
+ * short is the start of what was sent.
+ */
+function isDraftOf(stored: string, sent: string): boolean {
+  const draft = stored.trim();
+  const prompt = sent.trim();
+  if (draft === "" || prompt === "") return false;
+  return draft === prompt || (prompt.length > draft.length && prompt.startsWith(draft) && stored.length >= MAX_DRAFT_CHARS);
 }
 
 /**
@@ -146,7 +160,7 @@ export function draftForNewDialog(
  * while this create ran may have written a new one, and that one is unspent.
  */
 export function clearsDraft(stored: string, carried: string): boolean {
-  return carried !== "" && stored === carried;
+  return isDraftOf(stored, carried);
 }
 
 /**

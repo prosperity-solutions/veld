@@ -4729,7 +4729,8 @@ struct CreateWorktreeBody {
     outfit_chosen: bool,
     /// A token the caller picks so it can ask how far this create has got
     /// (`GET /api/worktrees/progress/{key}`) while the request is still open.
-    /// Absent: nothing is recorded. See [`CreateProgress`].
+    /// Absent, empty, over [`PROGRESS_KEY_MAX`] bytes or already taken by a
+    /// create still running: nothing is recorded. See [`CreateProgress`].
     #[serde(default)]
     progress_key: Option<String>,
 }

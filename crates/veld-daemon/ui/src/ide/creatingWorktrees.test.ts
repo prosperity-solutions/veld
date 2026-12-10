@@ -84,6 +84,7 @@ describe("takenWhileCreating", () => {
 describe("draftForNewDialog", () => {
   it("does not offer a prompt that is already on its way", () => {
     expect(draftForNewDialog("do it", [creating({ prompt: "do it" })], "/repo")).toBe("");
+    expect(draftForNewDialog("do it\n", [creating({ prompt: "do it" })], "/repo")).toBe("");
   });
 
   it("does not offer a prompt whose worktree is made and whose agent waits to be opened", () => {
@@ -104,6 +105,13 @@ describe("clearsDraft", () => {
     expect(clearsDraft("do it", "do it")).toBe(true);
     expect(clearsDraft("a newer draft", "do it")).toBe(false);
     expect(clearsDraft("", "")).toBe(false);
+    // Stored as typed, sent trimmed.
+    expect(clearsDraft("do it\n", "do it")).toBe(true);
+    expect(clearsDraft("  do it  ", "do it")).toBe(true);
+    // Cut short by the draft cap: still the draft of what was sent.
+    const long = "x".repeat(9000);
+    expect(clearsDraft(long.slice(0, 8192), long)).toBe(true);
+    expect(clearsDraft("do", "do it")).toBe(false);
   });
 });
 

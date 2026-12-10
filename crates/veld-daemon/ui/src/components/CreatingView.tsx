@@ -1,9 +1,9 @@
 /**
  * What a worktree still being created shows when its row is opened.
  *
- * **A row being created opens like any other row.** It used to be a spinner
- * nobody could click, which left the person with a row that ignored them and
- * no way to tell a fetch from a slow hook from a hang. Opened, it says what the
+ * **A row being created opens like any other row.** A spinner alone would be
+ * a row that ignores the click, with no way to tell a fetch from a slow hook
+ * from a hang. Opened, it says what the
  * create is doing — the steps the daemon reports (`api.createProgress`), how
  * long it has been at it — and what happens when it is done: which agent
  * starts, on which prompt and files. The window then hands this view over to

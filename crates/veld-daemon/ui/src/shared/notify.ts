@@ -252,7 +252,8 @@ export function notifyTerminal(opts: TerminalNotifyOptions): void {
  * A finished background job, with the one thing worth doing about it on click.
  *
  * For a worktree create that ended while the person was elsewhere — "ready,
- * click to open" or "failed, click to reopen the dialog". The same clickable
+ * click to open", or "failed, click to go back to its project", where its
+ * dialog then reopens. The same clickable
  * shape as [`notifyTerminal`], close button included, and marked as an overlay
  * like [`notifyError`]: it arrives on no click of its own, so nothing has
  * suspended the panes and it would otherwise land under a browser pane. Hence

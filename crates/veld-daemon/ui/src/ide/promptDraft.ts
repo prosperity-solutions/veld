@@ -75,7 +75,7 @@ export function rememberPromptDraft(
 }
 
 /** Longest draft kept. See [`rememberPromptDraft`]. */
-const MAX_DRAFT_CHARS = 8192;
+export const MAX_DRAFT_CHARS = 8192;
 
 /** What this project was typing, or `""` if it was not. */
 export function recallPromptDraft(store: KeyValueStore, repoRoot: string): string {
