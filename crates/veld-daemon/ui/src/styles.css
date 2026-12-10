@@ -1514,6 +1514,23 @@ body.pointer-dragging * {
   flex: none;
   color: var(--danger);
 }
+/* A worktree still being created (`ide/creatingWorktrees.ts`): the click's
+   immediate answer. It opens like any row — onto what the create is doing
+   (`CreatingView`) — but cannot be dragged yet; the name is dimmed until the
+   real row replaces it. */
+.wt-row.creating {
+  cursor: pointer;
+}
+.wt-row.creating .wt-alias {
+  opacity: 0.6;
+}
+.wt-creating-spinner {
+  flex: none;
+  margin-left: auto;
+}
+.wt-row.creating.slim .wt-creating-spinner {
+  margin: 0 auto;
+}
 /* Came *back* out of trash because the removal failed. Full opacity — it is a
    live worktree again — with the branch column carrying the reason. */
 .wt-row.failed-remove::before {
@@ -6165,4 +6182,171 @@ body[data-theme="light"] .project-sq.active {
   display: flex;
   align-items: center;
   gap: 0;
+}
+
+/* The New worktree dialog on its way into the rail row that replaces it
+   (`ide/flight.ts`). Above everything, Mantine's modal included — it is a copy
+   of that modal, standing in for it — and never a target. */
+.flight-ghost {
+  position: fixed;
+  z-index: 10000;
+  overflow: hidden;
+  pointer-events: none;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+.flight-ghost-content {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
+}
+
+/* A row being created, opened (`components/CreatingView.tsx`): what the create
+   is doing, where the worktree's panes will be. */
+.creating-view {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  overflow: auto;
+  outline: none;
+}
+.creating-card {
+  width: min(520px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 22px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  animation: creating-card-in 240ms ease-out;
+}
+@keyframes creating-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .creating-card {
+    animation: none;
+  }
+}
+.creating-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.creating-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.creating-elapsed {
+  margin-left: auto;
+  flex: none;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.creating-sub {
+  margin: -8px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.creating-sub code {
+  color: var(--text);
+}
+.creating-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.creating-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--faint);
+}
+.creating-step.active {
+  color: var(--text);
+}
+.creating-step.done {
+  color: var(--muted);
+}
+.creating-step-glyph {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+/* Pending: a hollow ring. Done: a filled dot in the live colour. Active: the
+   spinner, drawn by the component. */
+.creating-step.pending .creating-step-glyph::before,
+.creating-step.done .creating-step-glyph::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  box-sizing: border-box;
+}
+.creating-step.pending .creating-step-glyph::before {
+  border: 1px solid var(--border2);
+}
+.creating-step.done .creating-step-glyph::before {
+  background: var(--live);
+}
+.creating-next {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.creating-next p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.creating-next strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.creating-prompt {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.creating-files {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.creating-note {
+  margin: 0;
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1.5;
 }

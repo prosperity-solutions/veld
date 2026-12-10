@@ -52,6 +52,9 @@ pub fn routes() -> Router {
         // router's read-only-GET contract.
         .route("/api/repos/branches", get(list_branches))
         .route("/api/worktrees", post(create_worktree))
+        // How far a create still in flight has got, by the `progress_key` its
+        // request carried. A GET that reads one map entry.
+        .route("/api/worktrees/progress/{key}", get(create_progress))
         .route(
             "/api/worktrees/{id}",
             patch(patch_worktree).delete(delete_worktree),
@@ -2820,6 +2823,10 @@ struct HandoffView {
     /// is `GET …/handoff`'s answer (`started` there means running; `409 starting`
     /// while launching). In `POST /api/handoffs`' own answer, it is launching.
     started: bool,
+    /// The New worktree dialog's own prompt, not an agent's hand-off
+    /// ([`veld_core::db::Handoff::from_dialog`]): the rail words it as the
+    /// person's, and the window starts it without the hand-off review.
+    from_dialog: bool,
 }
 
 #[derive(Serialize)]
@@ -3304,7 +3311,7 @@ fn worktree_view_with(
     db: &Db,
     wt: WorktreeRecord,
     declared: &mut DeclaredConfigs,
-    handoffs: Option<&std::collections::HashMap<i64, (String, String, bool)>>,
+    handoffs: Option<&std::collections::HashMap<i64, veld_core::db::HandoffSession>>,
 ) -> WorktreeView {
     let config_path = veld_core::config::root_config_in(FsPath::new(&wt.path));
     let has_veld_config = config_path.is_some();
@@ -3482,10 +3489,11 @@ fn worktree_view_with(
         Some(all) => all.get(&wt.id).cloned(),
         None => db.handoff_session(wt.id).ok().flatten(),
     }
-    .map(|(session_id, pane, started)| HandoffView {
-        session_id,
-        pane,
-        started,
+    .map(|h| HandoffView {
+        session_id: h.session_id,
+        pane: h.pane,
+        started: h.taken,
+        from_dialog: h.from_dialog,
     });
     // Read before `wt` is moved into the view below, the same reason `deleting` is.
     let git = git_signals_for(wt.id, &wt.path);
@@ -4724,6 +4732,32 @@ struct CreateWorktreeBody {
     /// route that builds the request decides.
     #[serde(skip)]
     outfit_chosen: bool,
+    /// A token the caller picks so it can ask how far this create has got
+    /// (`GET /api/worktrees/progress/{key}`) while the request is still open.
+    /// Absent, empty, over [`PROGRESS_KEY_MAX`] bytes or already taken by a
+    /// create still running: nothing is recorded. See [`CreateProgress`].
+    #[serde(default)]
+    progress_key: Option<String>,
+    /// The New worktree dialog's agent, for the daemon to start the moment the
+    /// checkout exists — see [`start_dialog_agent`]. Every other caller leaves it
+    /// out, and [`create_worktree`] takes it off before the checkout is made.
+    #[serde(default)]
+    agent_start: Option<DialogAgentStart>,
+}
+
+/// The agent the New worktree dialog asked for, with the first message it is to
+/// start on.
+#[derive(Deserialize)]
+struct DialogAgentStart {
+    /// The agent pane, by its id in the project's `veld.json`.
+    pane: String,
+    /// The session to start it under, chosen by the window: its attachments were
+    /// uploaded against it (`POST /api/pty/sessions/{id}/reserve`) before the
+    /// create, and the window's tab attaches to it afterwards.
+    session_id: String,
+    /// The prompt, with the uploaded files' paths already mentioned in it
+    /// (`launchPrompt` in the UI).
+    prompt: String,
 }
 
 impl CreateWorktreeBody {
@@ -4748,8 +4782,16 @@ impl CreateWorktreeBody {
 }
 
 async fn create_worktree(
+    headers: axum::http::HeaderMap,
     Json(mut body): Json<CreateWorktreeBody>,
 ) -> Result<Json<CreatedWorktreeView>, ApiError> {
+    // **A create that starts an agent is a launch**, so it gets the launch routes'
+    // DNS-rebinding guard (`create_handoff`): a rebound page is same-origin and
+    // sends `X-Veld-Request` like any other, and `Host` is what names it. A plain
+    // create only makes a checkout, and keeps the rules it had.
+    if body.agent_start.is_some() {
+        super::file_pane::require_local_host(&headers)?;
+    }
     // The dialog sends a profile only when the picker holds one the person could
     // see and change — a preselected default they kept included (`outfit::apply`).
     body.outfit_chosen = body.outfit.is_some();
@@ -4774,17 +4816,149 @@ async fn create_worktree(
     // leave a checkout silently wearing the clone's profile instead, and a
     // git-cow create can take minutes (it warms its template from the main
     // checkout) before its `.next` cleanup, its hook, and the rail's name, marker
-    // and lane.
-    tokio::spawn(create_checkout(body))
-        .await
-        .map_err(|e| {
-            warn!("create worktree task failed: {e}");
-            err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the create failed partway ({e}) — check the rail before retrying"),
-            )
-        })?
-        .map(Json)
+    // and lane. The agent's start is in the same task, for the same reason: a
+    // reload must not leave the checkout made and its agent never started.
+    let agent = body.agent_start.take();
+    tokio::spawn(async move {
+        let mut created = create_checkout(body).await?;
+        if let Some(agent) = agent {
+            start_dialog_agent(&mut created, agent).await;
+        }
+        Ok::<_, ApiError>(created)
+    })
+    .await
+    .map_err(|e| {
+        warn!("create worktree task failed: {e}");
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the create failed partway ({e}) — check the rail before retrying"),
+        )
+    })?
+    .map(Json)
+}
+
+/// Whether [`start_dialog_agent`] may go on to look for the pane: the checkout's
+/// setup did not fail, and the request names a pane, a session id the daemon
+/// accepts and a prompt a launch can carry.
+fn dialog_agent_acceptable(failed_setup: bool, agent: &DialogAgentStart) -> bool {
+    !failed_setup
+        && !agent.pane.is_empty()
+        && veld_core::agent::valid_session_id(&agent.session_id)
+        && !agent.prompt.trim().is_empty()
+        && !agent.prompt.contains('\0')
+        && agent.prompt.len() <= veld_core::agent::MAX_LAUNCH_PROMPT_BYTES
+}
+
+/// Start the New worktree dialog's agent in the checkout just made, without
+/// waiting for anyone to open it.
+///
+/// **The dialog no longer switches to the new worktree** — the person stays where
+/// they were — and the window starts an agent only when it shows the worktree, so
+/// before this the prompt sat unread until the row was clicked. This is the
+/// hand-off path (`worktree.autostartHandoffs`, [`record_handoff`]) with the
+/// person's own prompt: the agent is recorded as the checkout's pending pane,
+/// marked `Launching`, and started detached; the window's tab then attaches to
+/// it as it does to a started hand-off.
+///
+/// **Not gated on `worktree.autostartHandoffs`.** That setting is about agents
+/// starting each other unattended; here the person just wrote the prompt and
+/// pressed Create, which is the consent the setting stands in for.
+///
+/// **The session id is the window's**, unlike `create_handoff`'s, which the
+/// daemon mints: the window uploads the dialog's files against it before the
+/// create, so it must exist first. Only its shape is checked here; a clash with a
+/// live session or a start in progress is refused further on (`begin_autostart`,
+/// `prepare_ticket`), and gives the row back to waiting rather than reaching
+/// another session.
+///
+/// **The row is marked as the dialog's** ([`veld_core::db::Db::put_dialog_handoff`]):
+/// if the start fails after this returns — no input within the wait, the agent
+/// exits, the daemon restarts — it goes back to waiting, and the window starts it
+/// on the next open as the person's own prompt rather than as a task an agent
+/// handed off.
+///
+/// Anything that stops it leaves no trace and no `handoff` on the answer, and the
+/// window falls back to starting the agent itself when the worktree is first
+/// shown, as before: no agent where outfit or the git-cow hook failed (the
+/// window's own rule), an id or prompt the daemon would not take, a pane this
+/// checkout cannot start, one the main checkout declares differently
+/// ([`same_pane_in`]: the branch may be anyone's), or no free slot.
+async fn start_dialog_agent(created: &mut CreatedWorktreeView, agent: DialogAgentStart) {
+    let failed_setup = created.outfit.as_ref().is_some_and(|o| o.error.is_some())
+        || created
+            .git_cow
+            .as_ref()
+            .is_some_and(|r| r.post_checkout_error.is_some());
+    if !dialog_agent_acceptable(failed_setup, &agent) {
+        return;
+    }
+    let DialogAgentStart {
+        pane: wanted,
+        session_id,
+        prompt,
+    } = agent;
+    let worktree_id = created.worktree.worktree.id;
+    let main_checkout = created.worktree.worktree.repo_root.clone();
+    let path = created.worktree.worktree.path.clone();
+    let Some(pane) = handoff_autostart_pane(&created.worktree.ide.panes, &wanted) else {
+        return;
+    };
+    let (session, text) = (session_id.clone(), prompt.clone());
+    let started = crate::offload::blocking(move || {
+        if !same_pane_in(FsPath::new(&main_checkout), FsPath::new(&path), &pane) {
+            return None;
+        }
+        if !super::pty::begin_autostart(&session_id) {
+            return None;
+        }
+        let db = match open_desktop_db() {
+            Ok(db) => db,
+            Err(_) => {
+                super::pty::end_autostart(&session_id);
+                return None;
+            }
+        };
+        // Recorded and marked `Launching` in one step, so no window reads it
+        // `Waiting` and starts a second agent alongside.
+        let marked = db
+            .put_dialog_handoff(worktree_id, &session_id, &pane, &prompt)
+            .and_then(|()| {
+                db.set_handoff_launch(
+                    worktree_id,
+                    &session_id,
+                    veld_core::db::HandoffLaunch::Waiting,
+                    veld_core::db::HandoffLaunch::Launching,
+                    Some(&pane),
+                )
+            });
+        if !matches!(marked, Ok(true)) {
+            if let Err(e) = &marked {
+                warn!("agent for worktree {worktree_id} not recorded: {e}");
+            }
+            let _ = db.finish_handoff(worktree_id, &session_id);
+            super::pty::end_autostart(&session_id);
+            return None;
+        }
+        Some(pane)
+    })
+    .await;
+    let Some(pane) = started else {
+        return;
+    };
+    created.worktree.handoff = Some(HandoffView {
+        session_id: session.clone(),
+        pane: pane.clone(),
+        started: true,
+        from_dialog: true,
+    });
+    // Not awaited: the answer says the worktree exists now, and the agent may
+    // take a minute to open an input.
+    tokio::spawn(super::pty::autostart_handoff(
+        worktree_id,
+        session,
+        pane,
+        text,
+    ));
 }
 
 /// Refuse an outfit profile that outfit would not apply here, before anything is
@@ -4834,6 +5008,7 @@ fn check_outfit(state: &super::outfit::OutfitState, profile: &str) -> Result<(),
 /// [`create_handoff`] does) must hold a [`HandoffInFlight`] across the call, or the
 /// row shows up ungrouped for the length of the checkout first.
 async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView, ApiError> {
+    let progress = CreateProgress::start(body.progress_key.as_deref());
     validate_branch(&body.branch)?;
     let source = body.create_from();
     // A remote ref is passed to git as a start point, so it gets the same
@@ -5084,6 +5259,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
             // (offline, a repo with no remote). None of them blocks the create,
             // and the create response does not say which one was used.
             let start_point = if db.git_create_from() == GitCreateSource::Origin {
+                progress.set(CreatePhase::Fetching);
                 default_start_point(&repo_root).await
             } else {
                 None
@@ -5139,6 +5315,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
             // Best-effort from here: offline is not a reason to refuse a
             // checkout of the ref that is already on disk.
             if let Some((remote, _)) = remote_ref.split_once('/') {
+                progress.set(CreatePhase::Fetching);
                 let _ = git(&repo_root, &["fetch", remote]).await;
             }
             // `--track` states the intent rather than relying on
@@ -5229,6 +5406,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
     let remembered = db
         .remember_adopted_path(&repo_root, &adopted_path)
         .map_err(write_err)?;
+    progress.set(CreatePhase::CheckingOut);
     let added = match &tool {
         git_cow::CreateTool::Git => {
             let args = spec.git_args();
@@ -5269,6 +5447,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
     let carry_over = match captured {
         None => None,
         Some(work) => {
+            progress.set(CreatePhase::CarryingOver);
             let error = apply_captured(&checkout_path, &work).await.err();
             // Counted from the new checkout rather than from the capture, so
             // the number describes what actually arrived. See
@@ -5285,6 +5464,9 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
     // After the carry-over, so the carried files are what outfit checks before it
     // swaps anything — it refuses to hide uncommitted changes, and says how to
     // proceed, rather than losing them.
+    if body.outfit.is_some() {
+        progress.set(CreatePhase::Outfit);
+    }
     let outfit = match body.outfit.as_deref() {
         None => None,
         Some(profile) => Some(OutfitReport {
@@ -5295,6 +5477,7 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
         }),
     };
 
+    progress.set(CreatePhase::Finishing);
     let worktrees = sync_repo_worktrees(&db, &repo_root).await?;
     let created = worktrees
         .into_iter()
@@ -5566,6 +5749,8 @@ async fn create_handoff(
         emoji: None,
         marker_color: None,
         outfit_chosen: body.outfit.as_deref().is_some_and(|n| !n.trim().is_empty()),
+        progress_key: None,
+        agent_start: None,
         outfit,
     };
     let agent = agent.unwrap_or_default().to_owned();
@@ -6247,6 +6432,107 @@ fn check_handoff_agent(panes: &[PaneView], agent: Option<&str>) -> Result<(), Ap
     }
 }
 
+/// Where a create in flight has got to — what the New worktree dialog's
+/// placeholder shows while the request is still open.
+///
+/// **Coarse on purpose, and in the order `create_checkout` reaches them.** The
+/// phases are the steps that can each take long enough to wonder about: the
+/// fetch, `git worktree add` (which runs the project's post-checkout hook, and
+/// under git-cow may warm a template first — the one that takes minutes), the
+/// carry-over, the outfit pin, and the sync and rename after them. The
+/// validation before the fetch is `Checking`. Nothing finer is reported,
+/// because nothing finer is known: the hook is git's child, not ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CreatePhase {
+    Checking,
+    Fetching,
+    CheckingOut,
+    CarryingOver,
+    Outfit,
+    Finishing,
+}
+
+/// `progress_key` → the phase a create is in. Only creates that sent a key are
+/// here, and only while they run: [`CreateProgress`] removes its entry when it
+/// drops, on success and on every early return alike, and the create runs
+/// detached (`create_worktree`), so a client that went away mid-way cannot leave
+/// one behind.
+static CREATES_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, CreatePhase>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The longest `progress_key` that is recorded. A key is the client's own token
+/// (a random id), not data; anything longer is ignored rather than stored.
+const PROGRESS_KEY_MAX: usize = 64;
+
+/// Records one create's phase under its `progress_key` until dropped.
+///
+/// **A key belongs to the first create that takes it.** A second create sent
+/// under a key already in use records nothing: otherwise the two would
+/// overwrite each other's phase, and whichever finished first would remove the
+/// entry the other was still reporting under.
+struct CreateProgress(Option<String>);
+
+impl CreateProgress {
+    fn start(key: Option<&str>) -> Self {
+        let Some(key) = key.filter(|k| !k.is_empty() && k.len() <= PROGRESS_KEY_MAX) else {
+            return Self(None);
+        };
+        let mut in_flight = CREATES_IN_FLIGHT
+            .lock()
+            .expect("creates in flight poisoned");
+        match in_flight.entry(key.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(_) => Self(None),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(CreatePhase::Checking);
+                Self(Some(key.to_owned()))
+            }
+        }
+    }
+
+    fn set(&self, phase: CreatePhase) {
+        let Some(key) = &self.0 else { return };
+        CREATES_IN_FLIGHT
+            .lock()
+            .expect("creates in flight poisoned")
+            .insert(key.clone(), phase);
+    }
+}
+
+impl Drop for CreateProgress {
+    fn drop(&mut self) {
+        if let Some(key) = &self.0 {
+            CREATES_IN_FLIGHT
+                .lock()
+                .expect("creates in flight poisoned")
+                .remove(key);
+        }
+    }
+}
+
+/// `GET /api/worktrees/progress/{key}`'s answer.
+#[derive(Debug, Serialize)]
+struct CreateProgressView {
+    /// `null` when no create with this key is running: not started yet, or
+    /// already answered — the caller is waiting on the create's own response
+    /// for which.
+    phase: Option<CreatePhase>,
+}
+
+fn create_progress_of(key: &str) -> CreateProgressView {
+    let in_flight = CREATES_IN_FLIGHT
+        .lock()
+        .expect("creates in flight poisoned");
+    CreateProgressView {
+        phase: in_flight.get(key).copied(),
+    }
+}
+
+async fn create_progress(Path(key): Path<String>) -> Json<CreateProgressView> {
+    Json(create_progress_of(&key))
+}
+
 /// Hand-offs being created right now, as `(repo root, branch)`.
 ///
 /// `git worktree add` registers the checkout with git long before it finishes
@@ -6307,8 +6593,9 @@ impl Drop for HandoffInFlight {
 /// `started` says the daemon already launched it (`worktree.autostartHandoffs`):
 /// the window then attaches to the running session and neither reviews nor types
 /// the prompt. `409 starting` while the daemon is still handing it the prompt.
-/// `relaunch` says a daemon-started agent died before anyone opened it, so the
-/// prompt has run once in this checkout already.
+/// `relaunch` says a daemon-started agent died before anyone opened it, or its
+/// start was cut off mid-delivery, so the prompt may have run once in this
+/// checkout already.
 ///
 /// Reading does not retire it; spawning the session does (`pty::finish_agent_handoff`),
 /// so a window that reads it and then reloads leaves it for the next one. A
@@ -6346,14 +6633,23 @@ async fn get_handoff(
         } else {
             HandoffLaunch::Waiting
         };
+        // Dead: whether it got the prompt before it died is unknown, so the row
+        // remembers its start was cut off and the window asks before sending it
+        // again.
         let session = handoff.session_id.clone();
         crate::offload::blocking(move || {
-            open_desktop_db()?
-                .set_handoff_launch(id, &session, HandoffLaunch::Launching, to, None)
-                .map_err(write_err)
+            let db = open_desktop_db()?;
+            db.set_handoff_launch(id, &session, HandoffLaunch::Launching, to, None)
+                .map_err(write_err)?;
+            if to == HandoffLaunch::Waiting {
+                db.mark_handoff_interrupted(id, &session)
+                    .map_err(write_err)?;
+            }
+            Ok::<_, ApiError>(())
         })
         .await?;
         handoff.launch = to;
+        handoff.interrupted |= to == HandoffLaunch::Waiting;
     }
     // The daemon is handing the agent its prompt right now. Nothing to start and
     // nothing to attach to yet: a window typing into the agent mid-paste would
@@ -6406,7 +6702,10 @@ async fn get_handoff(
         "pane": handoff.pane,
         "prompt": handoff.prompt,
         "started": handoff.launch == HandoffLaunch::Running,
-        "relaunch": relaunch,
+        // Also after a start cut off mid-delivery (`interrupted`): the prompt may
+        // have reached the agent, so it is reviewed rather than resent unasked.
+        "relaunch": relaunch || handoff.interrupted,
+        "from_dialog": handoff.from_dialog,
     })))
 }
 
@@ -7365,6 +7664,74 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_agent_starts_only_on_a_clean_setup_and_a_request_it_can_carry() {
+        let start = |pane: &str, session_id: &str, prompt: &str| DialogAgentStart {
+            pane: pane.to_owned(),
+            session_id: session_id.to_owned(),
+            prompt: prompt.to_owned(),
+        };
+        let ok = start("claude", "0f3c9a", "fix the login timeout");
+        assert!(dialog_agent_acceptable(false, &ok));
+        // Outfit or the git-cow hook failed: no agent, as the window's own rule.
+        assert!(!dialog_agent_acceptable(true, &ok));
+        assert!(!dialog_agent_acceptable(false, &start("", "0f3c9a", "go")));
+        // An id the daemon would not use as a map key or in a log line.
+        assert!(!dialog_agent_acceptable(
+            false,
+            &start("claude", "a\r\nb", "go")
+        ));
+        assert!(!dialog_agent_acceptable(
+            false,
+            &start("claude", "0f3c9a", "  \n ")
+        ));
+        let long = "x".repeat(veld_core::agent::MAX_LAUNCH_PROMPT_BYTES + 1);
+        assert!(!dialog_agent_acceptable(
+            false,
+            &start("claude", "0f3c9a", &long)
+        ));
+        // No launch path carries a NUL; refused here rather than after the row
+        // was recorded and the start had failed.
+        assert!(!dialog_agent_acceptable(
+            false,
+            &start("claude", "0f3c9a", "fix\0it")
+        ));
+    }
+
+    /// A create that starts an agent is a launch: a page rebound to the daemon
+    /// still names itself in `Host`, and is refused before anything is made.
+    #[tokio::test]
+    async fn a_create_that_starts_an_agent_refuses_a_foreign_host() {
+        let body: CreateWorktreeBody = serde_json::from_str(
+            r#"{"repo_root":"/nowhere","branch":"b","agent_start":{"pane":"claude","session_id":"s1","prompt":"go"}}"#,
+        )
+        .unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("host", "evil.example:19899".parse().unwrap());
+        let refused = create_worktree(headers, Json(body)).await.err().unwrap();
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn the_create_body_takes_the_dialogs_agent_and_other_callers_need_none() {
+        let body: CreateWorktreeBody = serde_json::from_str(
+            r#"{"repo_root":"/r","branch":"b","agent_start":{"pane":"claude","session_id":"s1","prompt":"go"}}"#,
+        )
+        .unwrap();
+        let agent = body.agent_start.expect("agent_start read");
+        assert_eq!(
+            (
+                agent.pane.as_str(),
+                agent.session_id.as_str(),
+                agent.prompt.as_str()
+            ),
+            ("claude", "s1", "go")
+        );
+        let plain: CreateWorktreeBody =
+            serde_json::from_str(r#"{"repo_root":"/r","branch":"b"}"#).unwrap();
+        assert!(plain.agent_start.is_none());
+    }
+
+    #[test]
     fn a_handoff_agent_is_one_the_window_would_start() {
         let panes = vec![
             pane_view("claude", None, true, true),
@@ -7385,6 +7752,54 @@ mod tests {
                 body["error"]
             );
         }
+    }
+
+    #[test]
+    fn a_create_reports_its_phase_only_while_it_runs() {
+        let key = "test-a-create-reports-its-phase";
+        assert_eq!(create_progress_of(key).phase, None);
+        {
+            let progress = CreateProgress::start(Some(key));
+            assert_eq!(create_progress_of(key).phase, Some(CreatePhase::Checking));
+            progress.set(CreatePhase::CheckingOut);
+            assert_eq!(
+                create_progress_of(key).phase,
+                Some(CreatePhase::CheckingOut)
+            );
+            // The wire spelling the client switches on.
+            assert_eq!(
+                serde_json::to_value(create_progress_of(key)).unwrap()["phase"],
+                "checking_out"
+            );
+        }
+        // Dropped — the early-return path and the success path alike.
+        assert_eq!(create_progress_of(key).phase, None);
+    }
+
+    #[test]
+    fn a_create_without_a_usable_progress_key_records_nothing() {
+        let long = "k".repeat(PROGRESS_KEY_MAX + 1);
+        let _long = CreateProgress::start(Some(&long));
+        let _empty = CreateProgress::start(Some(""));
+        let _none = CreateProgress::start(None);
+        assert_eq!(create_progress_of(&long).phase, None);
+        assert_eq!(create_progress_of("").phase, None);
+    }
+
+    #[test]
+    fn a_progress_key_in_use_is_left_to_its_first_create() {
+        let key = "test-a-progress-key-in-use";
+        let first = CreateProgress::start(Some(key));
+        first.set(CreatePhase::Fetching);
+        {
+            let second = CreateProgress::start(Some(key));
+            second.set(CreatePhase::Outfit);
+            assert_eq!(create_progress_of(key).phase, Some(CreatePhase::Fetching));
+        }
+        // The second one finishing does not take the first one's entry with it.
+        assert_eq!(create_progress_of(key).phase, Some(CreatePhase::Fetching));
+        drop(first);
+        assert_eq!(create_progress_of(key).phase, None);
     }
 
     #[test]

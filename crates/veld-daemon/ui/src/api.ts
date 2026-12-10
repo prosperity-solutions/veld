@@ -308,6 +308,25 @@ export interface CarryOverReport {
   error?: string;
 }
 
+/**
+ * A step of a create the daemon is still working on, in the order it reaches
+ * them (`CreatePhase` in `desktop.rs`). `checking_out` is `git worktree add`, the
+ * project's post-checkout hook included — usually the long one.
+ */
+export type CreatePhase =
+  | "checking"
+  | "fetching"
+  | "checking_out"
+  | "carrying_over"
+  | "outfit"
+  | "finishing";
+
+/** {@link api.createProgress}'s answer. */
+export interface CreateProgress {
+  /** `null` once the create has answered, or before it has started. */
+  phase: CreatePhase | null;
+}
+
 /** {@link api.createWorktree}'s response: the worktree, plus its carry-over. */
 export interface CreatedWorktree extends Worktree {
   carry_over?: CarryOverReport;
@@ -400,7 +419,8 @@ export type CreateWorktreeSource =
 /**
  * `GET /api/worktrees/{id}/handoff`. `starting` while the daemon is still handing
  * the agent its prompt; `relaunch` when an agent the daemon started died before
- * anyone opened it, so this prompt already ran once in the checkout.
+ * anyone opened it, or its start was cut off mid-delivery, so this prompt may
+ * already have run once in the checkout.
  */
 export type HandoffRead =
   | { starting: true }
@@ -414,6 +434,11 @@ export interface WorktreeHandoff {
    *  starting or running, so no hourglass; from `GET …/handoff`, running — the
    *  window attaches to `session_id` and neither reviews nor types the prompt. */
   started: boolean;
+  /** The New worktree dialog's own prompt, not a task an agent handed off: the
+   *  daemon started it for the person who pressed Create, and this row is what
+   *  is left when that start failed. Started on open without the hand-off
+   *  review; absent from a daemon that predates it. */
+  from_dialog?: boolean;
 }
 
 /** Mirrors `veld_core::db::WorktreeLink`. A link an agent pinned to a worktree
@@ -1927,11 +1952,27 @@ export const api = {
      * profile — an empty string is not that, it names a profile.
      */
     outfit?: string;
+    /**
+     * A token of the caller's choosing, so it can ask
+     * `api.createProgress` how far this create has got while the request
+     * is still open. Omit it and nothing is recorded.
+     */
+    progress_key?: string;
+    /**
+     * The agent for the daemon to start as soon as the checkout exists, on
+     * `prompt` — the files' paths already in it. The answer's `handoff` says
+     * whether it did (`started`, under `session_id`); absent, the start is the
+     * window's.
+     */
+    agent_start?: { pane: string; session_id: string; prompt: string };
   }) =>
     request<CreatedWorktree>("/api/worktrees", {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  /** Where the create sent with `progress_key: key` has got. See {@link CreateProgress}. */
+  createProgress: (key: string) =>
+    request<CreateProgress>(`/api/worktrees/progress/${encodeURIComponent(key)}`),
   /**
    * Partial update — any combination of alias, display_name, emoji, marker_color
    * and lane.

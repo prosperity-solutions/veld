@@ -32,7 +32,8 @@ mod var_overrides;
 mod worktrees;
 
 pub use handoffs::{
-    HANDOFF_LANE, Handoff, HandoffLaunch, MAX_HANDOFF_NAME_COLUMNS, check_handoff_name,
+    HANDOFF_LANE, Handoff, HandoffLaunch, HandoffSession, MAX_HANDOFF_NAME_COLUMNS,
+    check_handoff_name,
 };
 pub use kv::PromotionState;
 pub use layouts::{LayoutRejected, LayoutWrite, MAX_LAYOUT_BYTES, PaneLayout};
@@ -1279,6 +1280,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "worktree-trash-cleanup",
         apply: migrate_v25_worktree_trash_cleanup,
     },
+    Migration {
+        version: 26,
+        name: "handoff-from-dialog",
+        apply: migrate_v26_handoff_from_dialog,
+    },
 ];
 
 fn migrate_v1_initial(conn: &Connection) -> rusqlite::Result<()> {
@@ -2278,6 +2284,27 @@ fn migrate_v25_worktree_trash_cleanup(conn: &Connection) -> rusqlite::Result<()>
         ALTER TABLE worktrees ADD COLUMN trash_cleaned_at TEXT NOT NULL DEFAULT '';
         ALTER TABLE worktrees ADD COLUMN trash_cleaned TEXT NOT NULL DEFAULT '';
         "#,
+    )
+}
+
+/// v26: a hand-off row the New worktree dialog recorded, rather than an agent.
+///
+/// The dialog's agent is started by the daemon through the hand-off machinery
+/// (`worktree_handoffs.started`, v22), so the person who pressed Create need not
+/// open the worktree first. When that start fails, the row goes back to waiting
+/// like any other, and the window starts it on the next open. `1` is what tells
+/// the window this is the person's own prompt: no "an agent handed this off"
+/// review, no hand-off wording in the rail. Every existing row was an agent's, so
+/// `0`.
+///
+/// `interrupted` marks a row whose daemon start was cut off mid-delivery (the
+/// daemon stopped, or the start lost its last write), so the agent may or may not
+/// have got the prompt before it was hung up. Skipping the review is only safe for
+/// a prompt that certainly never arrived; this is what tells the window to ask.
+fn migrate_v26_handoff_from_dialog(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "ALTER TABLE worktree_handoffs ADD COLUMN from_dialog INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE worktree_handoffs ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0;",
     )
 }
 
