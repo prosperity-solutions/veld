@@ -402,11 +402,11 @@ impl<S: SleepSetter> SleepManager<S> {
     }
 
     fn delete_marker(&self) {
-        if let Err(e) = std::fs::remove_file(&self.marker_path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                warn!(error = %e, path = %self.marker_path.display(),
+        if let Err(e) = std::fs::remove_file(&self.marker_path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(error = %e, path = %self.marker_path.display(),
                       "could not remove the keep-awake ownership marker");
-            }
         }
     }
 

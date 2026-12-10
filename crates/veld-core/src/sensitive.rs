@@ -47,13 +47,13 @@ pub fn encrypt_value(plaintext: &str) -> String {
 /// Decrypt a value that was encrypted with `encrypt_value`.
 /// If the value does not have the encrypted prefix, returns it as-is.
 pub fn decrypt_value(ciphertext: &str) -> String {
-    if let Some(encoded) = ciphertext.strip_prefix(ENCRYPTED_PREFIX) {
-        if let Ok(encrypted) = BASE64_STANDARD.decode(encoded) {
-            let key = get_machine_key();
-            let decrypted = xor_cipher(&encrypted, &key);
-            if let Ok(s) = String::from_utf8(decrypted) {
-                return s;
-            }
+    if let Some(encoded) = ciphertext.strip_prefix(ENCRYPTED_PREFIX)
+        && let Ok(encrypted) = BASE64_STANDARD.decode(encoded)
+    {
+        let key = get_machine_key();
+        let decrypted = xor_cipher(&encrypted, &key);
+        if let Ok(s) = String::from_utf8(decrypted) {
+            return s;
         }
     }
     // If decryption fails or value is not encrypted, return as-is.

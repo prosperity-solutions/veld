@@ -1967,13 +1967,11 @@ async fn default_branch_candidates(repo_root: &FsPath) -> Vec<String> {
         &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
     )
     .await
-    {
-        if let Some(b) = head
+        && let Some(b) = head
             .strip_prefix("refs/remotes/origin/")
             .filter(|b| !b.is_empty())
-        {
-            names.push(b.to_string());
-        }
+    {
+        names.push(b.to_string());
     }
     for cand in ["main", "master"] {
         if !names.iter().any(|n| n == cand) {
@@ -5253,10 +5251,8 @@ async fn create_checkout(body: CreateWorktreeBody) -> Result<CreatedWorktreeView
             // Only what this call recorded: a path already there belongs to a checkout
             // git still has registered (an unmounted volume refuses the add as "missing
             // but already registered"), and forgetting it would undo the user's adoption.
-            if remembered {
-                if let Err(e) = db.forget_adopted_path(&adopted_path) {
-                    warn!("create worktree: could not forget {adopted_path}: {e}");
-                }
+            if remembered && let Err(e) = db.forget_adopted_path(&adopted_path) {
+                warn!("create worktree: could not forget {adopted_path}: {e}");
             }
             return Err(err(StatusCode::UNPROCESSABLE_ENTITY, e));
         }
@@ -7073,10 +7069,10 @@ async fn start_worktree_run(
             return Err(err(StatusCode::BAD_REQUEST, "invalid node selection"));
         }
     }
-    if let Some(preset) = &body.preset {
-        if !is_safe_identifier(preset) {
-            return Err(err(StatusCode::BAD_REQUEST, "invalid preset name"));
-        }
+    if let Some(preset) = &body.preset
+        && !is_safe_identifier(preset)
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid preset name"));
     }
 
     // The engine's preflight answers here, in this request: a start it would

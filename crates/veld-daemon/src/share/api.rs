@@ -716,10 +716,10 @@ fn build_manifest(
                 _ => port_name.as_str(),
             };
             had_endpoints = true;
-            if let Some(filter) = nodes_filter {
-                if !filter.iter().any(|n| n == &ns.node_name) {
-                    continue;
-                }
+            if let Some(filter) = nodes_filter
+                && !filter.iter().any(|n| n == &ns.node_name)
+            {
+                continue;
             }
             let label = format!("{}:{}#{port_name}", ns.node_name, ns.variant);
             let share = port_share(&config, &ns.node_name, &ns.variant, port_name);

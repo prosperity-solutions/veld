@@ -90,18 +90,18 @@ impl LogFilter {
         }
         // An empty stream list is treated like `None` (match all) — emitting
         // `IN ()` would be a SQL syntax error.
-        if let Some(ref streams) = self.streams {
-            if !streams.is_empty() {
-                sql.push_str(" AND stream IN (");
-                for (i, s) in streams.iter().enumerate() {
-                    if i > 0 {
-                        sql.push(',');
-                    }
-                    sql.push('?');
-                    params.push(Box::new(s.to_string()));
+        if let Some(ref streams) = self.streams
+            && !streams.is_empty()
+        {
+            sql.push_str(" AND stream IN (");
+            for (i, s) in streams.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
                 }
-                sql.push(')');
+                sql.push('?');
+                params.push(Box::new(s.to_string()));
             }
+            sql.push(')');
         }
         (sql, params)
     }

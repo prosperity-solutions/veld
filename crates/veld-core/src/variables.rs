@@ -154,10 +154,10 @@ fn resolve_reference(reference: &str, ctx: &VariableContext) -> Result<String, V
 pub fn evaluate_fallback(expr: &str, values: &HashMap<String, String>) -> Option<String> {
     for part in expr.split("??") {
         let key = part.trim();
-        if let Some(val) = values.get(key) {
-            if !val.is_empty() {
-                return Some(val.clone());
-            }
+        if let Some(val) = values.get(key)
+            && !val.is_empty()
+        {
+            return Some(val.clone());
         }
     }
     None

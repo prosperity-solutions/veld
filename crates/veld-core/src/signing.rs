@@ -475,8 +475,8 @@ pub fn org_key_position(key: &PubKey) -> Option<(usize, usize)> {
 /// nothing red anywhere. `each_distinct_slot_is_verified_at_most_once` counts the
 /// calls, and counting them needs this seam.
 fn any_slot_verifies(sig: &[u8], mut verify: impl FnMut(&[u8]) -> bool) -> bool {
-    let mut tried: Vec<&[u8]> = Vec::new();
-    for slot in sig.chunks_exact(SIG_SLOT_LEN) {
+    let mut tried: Vec<&[u8; SIG_SLOT_LEN]> = Vec::new();
+    for slot in sig.as_chunks::<SIG_SLOT_LEN>().0 {
         // Byte-identical slots are verified once. Each verification hashes the
         // whole binary and the `.sig` is written by the caller, so a repeated slot
         // is free work handed to root — see [`MAX_SIG_SLOTS`] for the measured

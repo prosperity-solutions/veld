@@ -314,16 +314,16 @@ fn has_json_script(content: &str, script_name: &str) -> bool {
 
 /// Check if a Cargo.toml has [[bin]] or src/main.rs
 fn detect_cargo_binary(cargo_toml: &Path) -> bool {
-    if let Ok(content) = fs::read_to_string(cargo_toml) {
-        if content.contains("[[bin]]") {
-            return true;
-        }
+    if let Ok(content) = fs::read_to_string(cargo_toml)
+        && content.contains("[[bin]]")
+    {
+        return true;
     }
     // Also check for src/main.rs
-    if let Some(dir) = cargo_toml.parent() {
-        if dir.join("src/main.rs").exists() {
-            return true;
-        }
+    if let Some(dir) = cargo_toml.parent()
+        && dir.join("src/main.rs").exists()
+    {
+        return true;
     }
     false
 }
@@ -958,10 +958,11 @@ fn parse_selection(input: &str, services: &[DetectedService]) -> Vec<DetectedSer
                     }
                 }
             }
-        } else if let Ok(n) = part.parse::<usize>() {
-            if n >= 1 && n <= services.len() {
-                indices.push(n - 1);
-            }
+        } else if let Ok(n) = part.parse::<usize>()
+            && n >= 1
+            && n <= services.len()
+        {
+            indices.push(n - 1);
         }
     }
     indices.sort();

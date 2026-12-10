@@ -530,16 +530,15 @@ mod tests {
         let mut out = Vec::new();
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] == '[' {
-                if let Some(close) = (i..bytes.len()).find(|&j| bytes[j] == ']') {
-                    if close + 1 < bytes.len() && bytes[close + 1] == '(' {
-                        if let Some(end) = (close + 2..bytes.len()).find(|&j| bytes[j] == ')') {
-                            out.push(bytes[close + 2..end].iter().collect());
-                            i = end + 1;
-                            continue;
-                        }
-                    }
-                }
+            if bytes[i] == '['
+                && let Some(close) = (i..bytes.len()).find(|&j| bytes[j] == ']')
+                && close + 1 < bytes.len()
+                && bytes[close + 1] == '('
+                && let Some(end) = (close + 2..bytes.len()).find(|&j| bytes[j] == ')')
+            {
+                out.push(bytes[close + 2..end].iter().collect());
+                i = end + 1;
+                continue;
             }
             i += 1;
         }

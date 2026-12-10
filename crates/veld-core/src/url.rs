@@ -245,12 +245,12 @@ fn git_output(project_root: &Path, args: &[&str]) -> String {
 /// the previous run rather than accumulating stale instances.
 pub fn generate_run_name(project_root: &Path) -> String {
     // 1. If we're in a linked worktree, the folder name was chosen with intent.
-    if is_linked_worktree(project_root) {
-        if let Some(folder) = project_root.file_name().and_then(|n| n.to_str()) {
-            let slugged = slugify(folder);
-            if !slugged.is_empty() {
-                return slugged;
-            }
+    if is_linked_worktree(project_root)
+        && let Some(folder) = project_root.file_name().and_then(|n| n.to_str())
+    {
+        let slugged = slugify(folder);
+        if !slugged.is_empty() {
+            return slugged;
         }
     }
 

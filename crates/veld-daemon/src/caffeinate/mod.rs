@@ -400,10 +400,10 @@ async fn battery_capable() -> bool {
     // fixes it the same way: a hundred concurrent callers produce one probe and
     // ninety-nine clones of its answer.
     let mut cache = PRIVILEGED.lock().await;
-    if let Some((learned, answer)) = *cache {
-        if learned.elapsed() < PRIVILEGED_PROBE_TTL {
-            return answer;
-        }
+    if let Some((learned, answer)) = *cache
+        && learned.elapsed() < PRIVILEGED_PROBE_TTL
+    {
+        return answer;
     }
     let answer = HelperClient::connect_privileged().await.is_ok();
     *cache = Some((Instant::now(), answer));
@@ -668,17 +668,18 @@ async fn apply(
     // A live session that already holds the right thing is left strictly alone.
     // Deadlines live in `state`, not in the child, so a changed deadline is not a
     // reason to respawn an inhibitor — only a changed *coverage* is.
-    if let Some(session) = machine.session.as_mut() {
-        if session.coverage == plan.coverage && session.wanted_lease == plan.want_lease {
-            // `lease_required` can change while the argv and the lease do not:
-            // unplugging under a manual macOS hold keeps the same inhibitor and
-            // the same lease, and turns that lease from an early precaution into
-            // the only thing covering the lid. Respawning for it would be waste —
-            // the child is correct — but leaving it stale means a lease that is
-            // genuinely missing on battery stops being reported as a fault.
-            session.lease_required = plan.lease_required;
-            return Ok(());
-        }
+    if let Some(session) = machine.session.as_mut()
+        && session.coverage == plan.coverage
+        && session.wanted_lease == plan.want_lease
+    {
+        // `lease_required` can change while the argv and the lease do not:
+        // unplugging under a manual macOS hold keeps the same inhibitor and
+        // the same lease, and turns that lease from an early precaution into
+        // the only thing covering the lid. Respawning for it would be waste —
+        // the child is correct — but leaving it stale means a lease that is
+        // genuinely missing on battery stops being reported as a fault.
+        session.lease_required = plan.lease_required;
+        return Ok(());
     }
 
     spawn_session(machine, plan).await
@@ -869,10 +870,10 @@ static PREFS: LazyLock<Mutex<Option<(Instant, KeepAwakePrefs)>>> =
 /// on the status path.
 async fn cached_prefs() -> KeepAwakePrefs {
     let mut cache = PREFS.lock().await;
-    if let Some((learned, prefs)) = *cache {
-        if learned.elapsed() < PREFS_TTL {
-            return prefs;
-        }
+    if let Some((learned, prefs)) = *cache
+        && learned.elapsed() < PREFS_TTL
+    {
+        return prefs;
     }
     let prefs = load_prefs().await.unwrap_or_else(fallback_prefs);
     *cache = Some((Instant::now(), prefs));
@@ -974,10 +975,10 @@ async fn next_wakeup() -> Duration {
 /// privileged probe is, and for the same reason.
 async fn current_power() -> Power {
     let mut cache = POWER.lock().await;
-    if let Some((learned, answer)) = *cache {
-        if learned.elapsed() < POWER_TTL {
-            return answer;
-        }
+    if let Some((learned, answer)) = *cache
+        && learned.elapsed() < POWER_TTL
+    {
+        return answer;
     }
     let answer = power::read().await;
     *cache = Some((Instant::now(), answer));
@@ -1142,15 +1143,15 @@ async fn post_start(
     Json(body): Json<StartBody>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     check_csrf(&headers).map_err(|s| (s, "missing X-Veld-Request header".to_owned()))?;
-    if let Some(secs) = body.duration_secs {
-        if !(MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&secs) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "duration_secs must be between {MIN_DURATION_SECS} and {MAX_DURATION_SECS}, or null for no limit"
-                ),
-            ));
-        }
+    if let Some(secs) = body.duration_secs
+        && !(MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&secs)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "duration_secs must be between {MIN_DURATION_SECS} and {MAX_DURATION_SECS}, or null for no limit"
+            ),
+        ));
     }
     // Falls back rather than refusing. The coffee button predates this feature
     // and had no database dependency at all, so a locked or unreadable DB must

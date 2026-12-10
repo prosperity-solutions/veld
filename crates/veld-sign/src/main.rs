@@ -426,7 +426,9 @@ fn key_parse_problem(e: &ed25519_dalek::pkcs8::Error) -> &'static str {
     use ed25519_dalek::pkcs8::Error;
     match e {
         Error::Asn1(_) => "the body is not valid DER, so the key is truncated or corrupt",
-        Error::KeyMalformed => "the DER parsed, but the key inside it is not a usable ed25519 key",
+        Error::KeyMalformed(_) => {
+            "the DER parsed, but the key inside it is not a usable ed25519 key"
+        }
         Error::ParametersMalformed => "the DER parsed, but its algorithm parameters are malformed",
         Error::PublicKey(_) => {
             "the DER parsed, but names a different algorithm — a PKCS#8 key, but not an ed25519 one"

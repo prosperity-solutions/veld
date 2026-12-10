@@ -1927,61 +1927,61 @@ impl Orchestrator {
             // stale-`stopping` reaper re-kills and finalizes it later, so
             // leak-freedom never depends on the label.
             let detail = end_detail_for_error(&e);
-            if let Ok(Some(mut persisted)) = self.db.get_run(&self.project_root, run_name) {
-                if persisted.run_id == run.run_id {
-                    let _ = self
-                        .db
-                        .begin_ending(&run.run_id, EndReason::Failed, Some(&detail));
-                    let pids: Vec<u32> = persisted.nodes.values().filter_map(|ns| ns.pid).collect();
-                    let confirmed = pids.is_empty() || kill_and_confirm(&pids).await;
-                    // Routes for anything that spawned far enough to get one,
-                    // before the hooks, matching the order `stop` uses.
-                    for ns in persisted.nodes.values() {
-                        self.remove_node_routes(run_name, ns).await;
-                    }
+            if let Ok(Some(mut persisted)) = self.db.get_run(&self.project_root, run_name)
+                && persisted.run_id == run.run_id
+            {
+                let _ = self
+                    .db
+                    .begin_ending(&run.run_id, EndReason::Failed, Some(&detail));
+                let pids: Vec<u32> = persisted.nodes.values().filter_map(|ns| ns.pid).collect();
+                let confirmed = pids.is_empty() || kill_and_confirm(&pids).await;
+                // Routes for anything that spawned far enough to get one,
+                // before the hooks, matching the order `stop` uses.
+                for ns in persisted.nodes.values() {
+                    self.remove_node_routes(run_name, ns).await;
+                }
 
-                    // Then the hooks the nodes that *did* come up still owe.
-                    // A failed start is the leak's worst shape: the node whose
-                    // container came up is often the one whose sibling then
-                    // failed its health check, so aborting here without a
-                    // teardown leaves the container behind and makes the retry
-                    // — the very next thing the user types — fail on the name.
-                    //
-                    // **Before the `clear_node_pid` loop below**, and that
-                    // ordering is load-bearing rather than tidy. A recorded PID
-                    // is the only evidence that a node had a process at all, and
-                    // `reap_pending_teardown` reads it to decide whether this
-                    // node's process outlived its kill — the one case where the
-                    // PID must stay recorded so the GC straggler sweep keeps
-                    // covering it. Clear it first and that decision is made
-                    // against a node that looks like it never spawned, so a
-                    // survivor stops being anybody's job.
-                    //
-                    // (Until earlier in this same change, `clear_node_pid` also
-                    // wrote `status = 'stopped'` — the teardown ledger — which
-                    // made the ordering critical for a second reason: clearing
-                    // first claimed a teardown that had not happened. It writes
-                    // only the PID now, and `Db::mark_node_torn_down` is the
-                    // ledger's sole writer.)
-                    self.reap_pending_teardown(run_name, &mut persisted).await;
+                // Then the hooks the nodes that *did* come up still owe.
+                // A failed start is the leak's worst shape: the node whose
+                // container came up is often the one whose sibling then
+                // failed its health check, so aborting here without a
+                // teardown leaves the container behind and makes the retry
+                // — the very next thing the user types — fail on the name.
+                //
+                // **Before the `clear_node_pid` loop below**, and that
+                // ordering is load-bearing rather than tidy. A recorded PID
+                // is the only evidence that a node had a process at all, and
+                // `reap_pending_teardown` reads it to decide whether this
+                // node's process outlived its kill — the one case where the
+                // PID must stay recorded so the GC straggler sweep keeps
+                // covering it. Clear it first and that decision is made
+                // against a node that looks like it never spawned, so a
+                // survivor stops being anybody's job.
+                //
+                // (Until earlier in this same change, `clear_node_pid` also
+                // wrote `status = 'stopped'` — the teardown ledger — which
+                // made the ordering critical for a second reason: clearing
+                // first claimed a teardown that had not happened. It writes
+                // only the PID now, and `Db::mark_node_torn_down` is the
+                // ledger's sole writer.)
+                self.reap_pending_teardown(run_name, &mut persisted).await;
 
-                    for (key, ns) in &persisted.nodes {
-                        if confirmed && ns.pid.is_some() {
-                            // Confirmed dead — a recorded PID under an ended
-                            // run means "possibly alive" to the GC straggler
-                            // sweep.
-                            let _ = self.db.clear_node_pid(&run.run_id, key);
-                        }
+                for (key, ns) in &persisted.nodes {
+                    if confirmed && ns.pid.is_some() {
+                        // Confirmed dead — a recorded PID under an ended
+                        // run means "possibly alive" to the GC straggler
+                        // sweep.
+                        let _ = self.db.clear_node_pid(&run.run_id, key);
                     }
-                    if confirmed {
-                        let _ = self.db.finalize_run(&run.run_id);
-                    } else {
-                        tracing::warn!(
-                            run_name,
-                            "startup failed but a spawned process did not die — \
+                }
+                if confirmed {
+                    let _ = self.db.finalize_run(&run.run_id);
+                } else {
+                    tracing::warn!(
+                        run_name,
+                        "startup failed but a spawned process did not die — \
                              leaving the run 'stopping' for the stale-stopping reaper"
-                        );
-                    }
+                    );
                 }
             }
             return Err(e);
@@ -2173,36 +2173,36 @@ impl Orchestrator {
                         );
                     }
                 });
-            if let Ok(out) = probe {
-                if out.exit_code == 0 {
-                    tracing::info!(
-                        node = sel.node,
-                        variant = sel.variant,
-                        "skip_if passed — skipping terminal node"
-                    );
-                    if let Some(ns) = run.nodes.get_mut(&key) {
-                        ns.status = NodeStatus::Skipped;
-                        ns.outputs.insert("exit_code".to_owned(), "0".to_owned());
-                    }
-                    if !run.execution_order.contains(&key) {
-                        run.execution_order.push(key.clone());
-                    }
-                    // Best-effort persist — a bookkeeping failure must not turn
-                    // a skipped (exit 0) result into an error.
-                    if let Err(e) = self.save_state(&run) {
-                        tracing::warn!(error = %e, "failed to persist skipped terminal node");
-                    }
-                    // A skipped oneshot is a passing one for history purposes.
-                    let detail = EndDetail {
-                        exit_code: Some(0),
-                        message: Some("terminal node skipped (skip_if passed)".to_owned()),
-                        ..Default::default()
-                    };
-                    let _ = self
-                        .db
-                        .begin_ending(&run.run_id, EndReason::Completed, Some(&detail));
-                    return Ok(0);
+            if let Ok(out) = probe
+                && out.exit_code == 0
+            {
+                tracing::info!(
+                    node = sel.node,
+                    variant = sel.variant,
+                    "skip_if passed — skipping terminal node"
+                );
+                if let Some(ns) = run.nodes.get_mut(&key) {
+                    ns.status = NodeStatus::Skipped;
+                    ns.outputs.insert("exit_code".to_owned(), "0".to_owned());
                 }
+                if !run.execution_order.contains(&key) {
+                    run.execution_order.push(key.clone());
+                }
+                // Best-effort persist — a bookkeeping failure must not turn
+                // a skipped (exit 0) result into an error.
+                if let Err(e) = self.save_state(&run) {
+                    tracing::warn!(error = %e, "failed to persist skipped terminal node");
+                }
+                // A skipped oneshot is a passing one for history purposes.
+                let detail = EndDetail {
+                    exit_code: Some(0),
+                    message: Some("terminal node skipped (skip_if passed)".to_owned()),
+                    ..Default::default()
+                };
+                let _ = self
+                    .db
+                    .begin_ending(&run.run_id, EndReason::Completed, Some(&detail));
+                return Ok(0);
             }
         }
 
@@ -2551,12 +2551,11 @@ impl Orchestrator {
                 .await;
 
                 // Kill process if running.
-                if let Some(pid) = node_state.pid {
-                    if process::is_alive(pid) {
-                        if let Err(e) = process::kill_process(pid).await {
-                            tracing::warn!(pid, error = %e, "failed to kill process");
-                        }
-                    }
+                if let Some(pid) = node_state.pid
+                    && process::is_alive(pid)
+                    && let Err(e) = process::kill_process(pid).await
+                {
+                    tracing::warn!(pid, error = %e, "failed to kill process");
                 }
                 // Sampled here, between the kill and the hook, for the same
                 // reason `reap_pending_teardown` samples before its hook: a
@@ -2904,10 +2903,10 @@ impl Orchestrator {
                 if ns.pid.is_some() && dead_node.is_none() {
                     dead_node = Some(key.clone());
                 }
-                if let Some(pid) = ns.pid {
-                    if process::is_alive(pid) {
-                        let _ = process::kill_process(pid).await;
-                    }
+                if let Some(pid) = ns.pid
+                    && process::is_alive(pid)
+                {
+                    let _ = process::kill_process(pid).await;
                 }
                 self.remove_node_routes(run_name, ns).await;
             }
@@ -4506,14 +4505,14 @@ async fn execute_start_server_isolated(
                             .map(|r| r.line)
                             .filter(|l| !l.is_empty())
                             .collect();
-                        if !lines.is_empty() {
-                            if let Some(ref tx) = tx {
-                                let _ = tx.send(ProgressEvent::NodeLogLines {
-                                    node: node.clone(),
-                                    variant: variant.clone(),
-                                    lines,
-                                });
-                            }
+                        if !lines.is_empty()
+                            && let Some(ref tx) = tx
+                        {
+                            let _ = tx.send(ProgressEvent::NodeLogLines {
+                                node: node.clone(),
+                                variant: variant.clone(),
+                                lines,
+                            });
                         }
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
@@ -4902,19 +4901,19 @@ async fn execute_command_isolated(
             ),
             Ok(_) => {}
         }
-        if let Ok(ref out) = skip_if_result {
-            if out.exit_code == 0 {
-                tracing::info!(
-                    node = sel.node,
-                    variant = sel.variant,
-                    "skip_if passed — skipping command step"
-                );
-                node_state.status = NodeStatus::Skipped;
-                node_state
-                    .outputs
-                    .insert("exit_code".to_owned(), "0".to_owned());
-                return Ok(());
-            }
+        if let Ok(ref out) = skip_if_result
+            && out.exit_code == 0
+        {
+            tracing::info!(
+                node = sel.node,
+                variant = sel.variant,
+                "skip_if passed — skipping command step"
+            );
+            node_state.status = NodeStatus::Skipped;
+            node_state
+                .outputs
+                .insert("exit_code".to_owned(), "0".to_owned());
+            return Ok(());
         }
     }
 

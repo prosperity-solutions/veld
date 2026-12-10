@@ -458,7 +458,7 @@ fn corrupt_file_shape(path: &Path) -> CorruptFileShape {
         .iter()
         .rev()
         .copied()
-        .find(|p| size != 0 && size % p == 0)
+        .find(|p| size != 0 && size.is_multiple_of(*p))
         .unwrap_or(0);
 
     // `read_exact`-style loop, and the error is reported rather than collapsed
@@ -579,10 +579,10 @@ impl Db {
         // The worktree root is the marked directory's parent for a default
         // `target/`; require the justfile before claiming it, since that is what
         // names the dev directory these two files share.
-        if let Some(root) = marked.parent() {
-            if root.join("justfile").is_file() {
-                return Some(root.join(".veld-dev").join("veld-cargo.db"));
-            }
+        if let Some(root) = marked.parent()
+            && root.join("justfile").is_file()
+        {
+            return Some(root.join(".veld-dev").join("veld-cargo.db"));
         }
         Some(marked.join("veld-dev.db"))
     }

@@ -177,10 +177,10 @@ impl Db {
     /// read rather than a scan of every worktree.
     pub fn file_grant_for_root(&self, root: &str) -> Result<String, DbError> {
         let forward = format!("{FILE_GRANT_PREFIX}{root}");
-        if let Some(existing) = self.kv_get(&forward)? {
-            if !existing.is_empty() {
-                return Ok(existing);
-            }
+        if let Some(existing) = self.kv_get(&forward)?
+            && !existing.is_empty()
+        {
+            return Ok(existing);
         }
         let grant = uuid::Uuid::new_v4().simple().to_string();
         self.kv_set(&forward, &grant)?;

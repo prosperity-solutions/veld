@@ -347,10 +347,10 @@ async fn listen(
     match tokio::time::timeout(wait, rx.recv()).await {
         Ok(Ok(chunk)) => {
             mode.feed(&chunk);
-            if let Some(sink) = sink {
-                if sink.len() < ECHO_SINK_BYTES {
-                    sink.extend_from_slice(&chunk);
-                }
+            if let Some(sink) = sink
+                && sink.len() < ECHO_SINK_BYTES
+            {
+                sink.extend_from_slice(&chunk);
             }
             Heard::Output
         }

@@ -209,21 +209,21 @@ pub async fn check_version_mismatch() -> Result<(), String> {
     };
     let mut running_helper_behind = false;
     let helper = helper_version_source(running, privileged, find_helper_on_disk);
-    if let Some((v, source)) = helper {
-        if let Some(line) = helper_mismatch(&v, &source, cli_version) {
-            // Behind, not merely different: a helper *newer* than this CLI is a
-            // stale `veld` earlier on PATH, and "the helper cannot restart"
-            // would explain the wrong direction.
-            running_helper_behind = matches!(source, HelperVersionSource::Running)
-                && veld_core::setup::is_newer(cli_version, &v);
-            mismatches.push(line);
-        }
+    if let Some((v, source)) = helper
+        && let Some(line) = helper_mismatch(&v, &source, cli_version)
+    {
+        // Behind, not merely different: a helper *newer* than this CLI is a
+        // stale `veld` earlier on PATH, and "the helper cannot restart"
+        // would explain the wrong direction.
+        running_helper_behind = matches!(source, HelperVersionSource::Running)
+            && veld_core::setup::is_newer(cli_version, &v);
+        mismatches.push(line);
     }
 
-    if let VersionResult::Ok(v) = find_and_query_version("veld-daemon") {
-        if v != cli_version {
-            mismatches.push(format!("veld-daemon is v{v} (expected v{cli_version})"));
-        }
+    if let VersionResult::Ok(v) = find_and_query_version("veld-daemon")
+        && v != cli_version
+    {
+        mismatches.push(format!("veld-daemon is v{v} (expected v{cli_version})"));
     }
 
     if mismatches.is_empty() {

@@ -183,14 +183,14 @@ async fn scan_and_update(
             // Check if any node with a PID has died.
             let mut any_dead = false;
             for node_state in run_state.nodes.values() {
-                if let Some(pid) = node_state.pid {
-                    if !is_process_alive(pid) {
-                        any_dead = true;
-                        info!(
-                            "process {pid} (node {}:{}) is no longer alive",
-                            node_state.node_name, node_state.variant
-                        );
-                    }
+                if let Some(pid) = node_state.pid
+                    && !is_process_alive(pid)
+                {
+                    any_dead = true;
+                    info!(
+                        "process {pid} (node {}:{}) is no longer alive",
+                        node_state.node_name, node_state.variant
+                    );
                 }
             }
 
@@ -231,11 +231,11 @@ async fn scan_and_update(
                 // left behind for good. `Failed` is also the more honest label
                 // for a node whose process died under it.
                 for node in run.nodes.values_mut() {
-                    if let Some(pid) = node.pid {
-                        if !is_process_alive(pid) {
-                            node.status = veld_core::state::NodeStatus::Failed;
-                            node.pid = None;
-                        }
+                    if let Some(pid) = node.pid
+                        && !is_process_alive(pid)
+                    {
+                        node.status = veld_core::state::NodeStatus::Failed;
+                        node.pid = None;
                     }
                 }
 
@@ -384,10 +384,10 @@ async fn run_liveness_checks(
         );
         let probe_interval = Duration::from_millis(liveness.interval_ms);
         let book = last_checks.get(&check_key).copied();
-        if let Some(b) = book {
-            if b.last_probe.elapsed() < probe_interval {
-                continue;
-            }
+        if let Some(b) = book
+            && b.last_probe.elapsed() < probe_interval
+        {
+            continue;
         }
         last_checks.insert(
             check_key.clone(),

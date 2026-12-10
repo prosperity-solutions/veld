@@ -143,10 +143,10 @@ pub async fn run(
                 veld_core::setup::UpdateHalf::Release,
             );
         }
-        if relaunch {
-            if let Some((app, _)) = veld_core::setup::desktop_app_status_in(app_dir.as_deref()) {
-                veld_core::setup::open_desktop_app(&app);
-            }
+        if relaunch
+            && let Some((app, _)) = veld_core::setup::desktop_app_status_in(app_dir.as_deref())
+        {
+            veld_core::setup::open_desktop_app(&app);
         }
         return 1;
     }
@@ -155,16 +155,16 @@ pub async fn run(
     // problem rather than a lock it just created. `--force` skips it the same way
     // it skips the acquisition below — the two must agree, or `--force` would
     // clear one gate and be stopped by the other.
-    if let Some(state) = update_lock::current() {
-        if !force {
-            return refuse_busy(
-                &state,
-                handoff,
-                &reported_version,
-                relaunch,
-                app_dir.as_deref(),
-            );
-        }
+    if let Some(state) = update_lock::current()
+        && !force
+    {
+        return refuse_busy(
+            &state,
+            handoff,
+            &reported_version,
+            relaunch,
+            app_dir.as_deref(),
+        );
     }
 
     // A terminal window, when the app asked for one. Everything after this point
@@ -285,11 +285,10 @@ async fn run_locked(
             // running" is how the user ends up with no window, no update, and a
             // report only the app could have shown them. `open` on a running app
             // focuses it, so guessing wrong costs a Dock bounce.
-            if relaunch {
-                if let Some((app, _)) = veld_core::setup::desktop_app_status_in(app_dir.as_deref())
-                {
-                    veld_core::setup::open_desktop_app(&app);
-                }
+            if relaunch
+                && let Some((app, _)) = veld_core::setup::desktop_app_status_in(app_dir.as_deref())
+            {
+                veld_core::setup::open_desktop_app(&app);
             }
             return 1;
         }
@@ -322,10 +321,10 @@ async fn run_locked(
     // Resolved now rather than before the update: see `DesktopPlan::reopen`. If
     // nothing is found there is nothing to open, which is the honest outcome of
     // an install that did not place a bundle.
-    if plan.reopen {
-        if let Some((app, _)) = veld_core::setup::desktop_app_status_in(plan.app_dir.as_deref()) {
-            veld_core::setup::open_desktop_app(&app);
-        }
+    if plan.reopen
+        && let Some((app, _)) = veld_core::setup::desktop_app_status_in(plan.app_dir.as_deref())
+    {
+        veld_core::setup::open_desktop_app(&app);
     }
 
     outcome.code
@@ -649,10 +648,8 @@ fn refuse_busy(
     // The app quit for an update that is not going to happen here. Give it back —
     // the same debt `DesktopPlan::reopen` describes, owed on a path that never
     // gets as far as building a plan.
-    if relaunch {
-        if let Some((app, _)) = veld_core::setup::desktop_app_status_in(app_dir) {
-            veld_core::setup::open_desktop_app(&app);
-        }
+    if relaunch && let Some((app, _)) = veld_core::setup::desktop_app_status_in(app_dir) {
+        veld_core::setup::open_desktop_app(&app);
     }
     EX_TEMPFAIL
 }
@@ -858,10 +855,11 @@ async fn hand_over_to_console(
     // also say it *is* a console run, and must have started after the launch.
     let start = std::time::Instant::now();
     loop {
-        if let Some(state) = update_lock::current() {
-            if state.origin == update_lock::Origin::Console && state.started_at >= launched_at {
-                return ConsoleHandoff::TookOver(launcher);
-            }
+        if let Some(state) = update_lock::current()
+            && state.origin == update_lock::Origin::Console
+            && state.started_at >= launched_at
+        {
+            return ConsoleHandoff::TookOver(launcher);
         }
         if start.elapsed() >= CONSOLE_HANDSHAKE {
             return ConsoleHandoff::Failed(format!(
@@ -1700,12 +1698,10 @@ async fn wait_for_daemon_version(expected_version: &str, timeout: std::time::Dur
             .get(format!("{}/api/health", veld_core::instance::daemon_base()))
             .send()
             .await
+            && let Ok(body) = resp.json::<serde_json::Value>().await
+            && body.get("version").and_then(|v| v.as_str()) == Some(expected_version)
         {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if body.get("version").and_then(|v| v.as_str()) == Some(expected_version) {
-                    return true;
-                }
-            }
+            return true;
         }
         if start.elapsed() >= timeout {
             return false;
@@ -1904,10 +1900,10 @@ async fn wait_for_helper_version(
     let start = std::time::Instant::now();
     let client = veld_core::helper::HelperClient::new(socket);
     loop {
-        if let Ok(Some(v)) = client.version().await {
-            if v == expected_version {
-                return true;
-            }
+        if let Ok(Some(v)) = client.version().await
+            && v == expected_version
+        {
+            return true;
         }
         if start.elapsed() >= timeout {
             return false;

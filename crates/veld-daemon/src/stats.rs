@@ -110,17 +110,17 @@ fn sample_once(collector: &mut StatsCollector) -> anyhow::Result<()> {
                     // tick. Hence the log: a permanently empty graph must be
                     // diagnosable, and "wrote a wrong zero" is not the better
                     // failure.
-                    if veld_core::process::is_alive(pid) {
-                        if let Some(tree) = collector.sample_tree(pid, sampled_at) {
-                            if tree.total.memory_bytes > 0 {
-                                samples.push((key.clone(), tree.total));
-                                trees.push((key.clone(), tree.processes));
-                            } else {
-                                debug!(
-                                    "node '{key}' of run '{run_name}' is alive but reports no \
+                    if veld_core::process::is_alive(pid)
+                        && let Some(tree) = collector.sample_tree(pid, sampled_at)
+                    {
+                        if tree.total.memory_bytes > 0 {
+                            samples.push((key.clone(), tree.total));
+                            trees.push((key.clone(), tree.processes));
+                        } else {
+                            debug!(
+                                "node '{key}' of run '{run_name}' is alive but reports no \
                                      memory — treating as exited/unreadable, not as zero"
-                                );
-                            }
+                            );
                         }
                     }
                 }

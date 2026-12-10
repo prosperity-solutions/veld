@@ -270,7 +270,7 @@ async fn follow_logs(
                     continue;
                 }
                 tick += 1;
-                if tick % 10 == 0 && watch_run && !page.live {
+                if tick.is_multiple_of(10) && watch_run && !page.live {
                     eprintln!("run has ended — stopping follow");
                     final_drain = true;
                 }

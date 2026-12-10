@@ -652,10 +652,10 @@ fn find_non_localhost_domains(
             node_cfg.url_template.as_deref(),
             variant_cfg.url_template.as_deref(),
         );
-        if let Ok(hostname) = url::evaluate_url_template(template, &dummy) {
-            if !url::is_localhost_domain(&hostname) {
-                offenders.push((sel.to_string(), hostname));
-            }
+        if let Ok(hostname) = url::evaluate_url_template(template, &dummy)
+            && !url::is_localhost_domain(&hostname)
+        {
+            offenders.push((sel.to_string(), hostname));
         }
     }
     offenders

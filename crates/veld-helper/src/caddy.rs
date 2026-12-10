@@ -202,12 +202,12 @@ impl CertGate {
         // A Caddy that was just restarted renews in the background, so it
         // legitimately still serves the old certificate for a moment. Without
         // this, "still broken" would mean "restart again", every minute, forever.
-        if let Some(last) = self.last_restart {
-            if now.duration_since(last) < CERT_RESTART_COOLDOWN {
-                return CertVerdict::Overdue {
-                    strikes: self.strikes,
-                };
-            }
+        if let Some(last) = self.last_restart
+            && now.duration_since(last) < CERT_RESTART_COOLDOWN
+        {
+            return CertVerdict::Overdue {
+                strikes: self.strikes,
+            };
         }
         // Cleared before the restart, not after: the probes taken while the new
         // Caddy is still renewing must not count towards the next one.
@@ -919,11 +919,11 @@ fn open_log_for_append(path: &Path) -> std::io::Result<std::fs::File> {
 /// root-owned, which is what makes this a belt-and-braces check rather than the
 /// only defence.
 fn prepare_caddy_log(path: &Path) -> bool {
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            warn!(error = %e, path = %parent.display(), "cannot create caddy log directory — caddy will run without a log");
-            return false;
-        }
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        warn!(error = %e, path = %parent.display(), "cannot create caddy log directory — caddy will run without a log");
+        return false;
     }
 
     match std::fs::symlink_metadata(path) {
@@ -1109,10 +1109,10 @@ fn is_reserved_route_id(id: &str, route: &serde_json::Value) -> bool {
     if id == "veld-management" || id == "veld-sentinel" {
         return true;
     }
-    if let Some(host) = id.strip_prefix("veld-mgmt-") {
-        if stored_route_hostname(route) == Some(host) {
-            return true;
-        }
+    if let Some(host) = id.strip_prefix("veld-mgmt-")
+        && stored_route_hostname(route) == Some(host)
+    {
+        return true;
     }
     if let Some(tail) = id
         .strip_prefix("veld-join-")
@@ -1315,10 +1315,10 @@ fn build_full_config(
             .and_then(|v| v.as_str())
             .cmp(&b.get("@id").and_then(|v| v.as_str()))
     });
-    if !entries.is_empty() {
-        if let Some(routes) = config["apps"]["http"]["servers"]["veld"]["routes"].as_array_mut() {
-            routes.extend(entries);
-        }
+    if !entries.is_empty()
+        && let Some(routes) = config["apps"]["http"]["servers"]["veld"]["routes"].as_array_mut()
+    {
+        routes.extend(entries);
     }
 
     // Every hostname veld serves has to be *named* in the certificate policy, or

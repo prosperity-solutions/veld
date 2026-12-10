@@ -846,15 +846,15 @@ impl Db {
         // Both marker channels are validated before either is written, for the
         // same both-or-neither reason the alias is: a patch carrying a good glyph
         // and a bad colour must not half-apply.
-        if let Some(e) = emoji {
-            if !is_worktree_emoji(e) {
-                return Err(DbError::InvalidEmoji(e.to_owned()));
-            }
+        if let Some(e) = emoji
+            && !is_worktree_emoji(e)
+        {
+            return Err(DbError::InvalidEmoji(e.to_owned()));
         }
-        if let Some(c) = marker_color {
-            if !is_worktree_color(c) {
-                return Err(DbError::InvalidColor(c.to_owned()));
-            }
+        if let Some(c) = marker_color
+            && !is_worktree_color(c)
+        {
+            return Err(DbError::InvalidColor(c.to_owned()));
         }
         let mut conn = self.lock();
         // The collision check and the write share one IMMEDIATE transaction,
@@ -925,25 +925,25 @@ impl Db {
         // concurrent `delete_lane` cannot slip a dangling name past it. The read
         // path tolerates a dangling name anyway — belt and braces, because the
         // alternative is a worktree the user cannot see in any group.
-        if let Some(lane) = lane {
-            if !lane.is_empty() {
-                // `name != ?3` excludes the ungrouped section's position row. It is
-                // in `lanes`, so a bare EXISTS accepts it — and a worktree filed
-                // there is in no section at all: `railGroups` counts the name as
-                // known, so the row is not ungrouped either, and nothing emits a
-                // group for it. That is the "a row the user cannot reach" failure
-                // the comment above exists to prevent, so it is refused at the
-                // write rather than tolerated at the read.
-                let known: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM lanes
+        if let Some(lane) = lane
+            && !lane.is_empty()
+        {
+            // `name != ?3` excludes the ungrouped section's position row. It is
+            // in `lanes`, so a bare EXISTS accepts it — and a worktree filed
+            // there is in no section at all: `railGroups` counts the name as
+            // known, so the row is not ungrouped either, and nothing emits a
+            // group for it. That is the "a row the user cannot reach" failure
+            // the comment above exists to prevent, so it is refused at the
+            // write rather than tolerated at the read.
+            let known: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lanes
                       WHERE repo_root = (SELECT repo_root FROM worktrees WHERE id = ?1)
                         AND name = ?2 AND name != ?3)",
-                    params![id, lane, UNGROUPED_LANE],
-                    |r| r.get(0),
-                )?;
-                if !known {
-                    return Err(DbError::UnknownLane(lane.to_owned()));
-                }
+                params![id, lane, UNGROUPED_LANE],
+                |r| r.get(0),
+            )?;
+            if !known {
+                return Err(DbError::UnknownLane(lane.to_owned()));
             }
         }
         // A lane change clears the manual position.

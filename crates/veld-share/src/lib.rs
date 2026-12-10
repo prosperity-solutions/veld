@@ -104,10 +104,10 @@ mod tests {
         // Host accept loop.
         let host_ep2 = host_ep.clone();
         tokio::spawn(async move {
-            if let Some(incoming) = host_ep2.accept().await {
-                if let Ok(conn) = incoming.await {
-                    let _ = super::host::serve_connection(conn, share).await;
-                }
+            if let Some(incoming) = host_ep2.accept().await
+                && let Ok(conn) = incoming.await
+            {
+                let _ = super::host::serve_connection(conn, share).await;
             }
         });
 

@@ -433,12 +433,11 @@ fn topological_stages(
             remaining.remove(resolved);
             // Decrement in-degree for nodes that depended on `resolved`.
             for n in remaining.iter() {
-                if let Some(d) = deps.get(*n) {
-                    if d.contains(resolved) {
-                        if let Some(count) = in_deg.get_mut(*n) {
-                            *count = count.saturating_sub(1);
-                        }
-                    }
+                if let Some(d) = deps.get(*n)
+                    && d.contains(resolved)
+                    && let Some(count) = in_deg.get_mut(*n)
+                {
+                    *count = count.saturating_sub(1);
                 }
             }
         }
@@ -613,18 +612,17 @@ fn check_string_for_ambiguous_refs(
                 let node_part = &inner[..dot_pos];
                 let field_part = &inner[dot_pos + 1..];
                 // Unqualified if node_part contains no ':'.
-                if !node_part.contains(':') {
-                    if let Some(variants) = active_variants.get(node_part) {
-                        if variants.len() > 1 {
-                            return Err(GraphError::AmbiguousReference {
-                                reference: format!("${{nodes.{inner}}}"),
-                                node: node_part.to_owned(),
-                                variants: variants.iter().map(|v| (*v).to_owned()).collect(),
-                                hint: variants[0].to_owned(),
-                                field: field_part.to_owned(),
-                            });
-                        }
-                    }
+                if !node_part.contains(':')
+                    && let Some(variants) = active_variants.get(node_part)
+                    && variants.len() > 1
+                {
+                    return Err(GraphError::AmbiguousReference {
+                        reference: format!("${{nodes.{inner}}}"),
+                        node: node_part.to_owned(),
+                        variants: variants.iter().map(|v| (*v).to_owned()).collect(),
+                        hint: variants[0].to_owned(),
+                        field: field_part.to_owned(),
+                    });
                 }
             }
             rest = &after[end..];

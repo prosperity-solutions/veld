@@ -313,10 +313,10 @@ pub fn emulator_args(bin: &str, script: &str) -> Vec<String> {
 fn linux_candidates() -> Vec<String> {
     let mut out = Vec::new();
     for var in ["VELD_TERMINAL", "TERMINAL"] {
-        if let Ok(v) = std::env::var(var) {
-            if !v.trim().is_empty() {
-                out.push(v.trim().to_string());
-            }
+        if let Ok(v) = std::env::var(var)
+            && !v.trim().is_empty()
+        {
+            out.push(v.trim().to_string());
         }
     }
     out.extend(
